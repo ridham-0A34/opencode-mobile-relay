@@ -437,7 +437,7 @@ function mergeCookies(Sp, Sr, Bp, Br, C, tombstones) {
       continue;
     }
 
-    const phoneChanged = !eqCookie(pSnap, bP);
+    const phoneChanged = !(pSnap && bP ? (pSnap.name === bP.name && pSnap.value === bP.value && String(pSnap.domain).toLowerCase() === String(bP.domain).toLowerCase() && pSnap.path === bP.path) : (pSnap === bP));
     const remoteChanged = !eqCookie(rSnap, bR);
     const phoneDeleted = Object.prototype.hasOwnProperty.call(bp, key) && !inP && bp[key] !== null;
     const remoteDeleted = Object.prototype.hasOwnProperty.call(br, key) && !inR && br[key] !== null;
@@ -767,6 +767,14 @@ async function handleV2Sync(body) {
   // phoneApply
   // cookies: full merged set
   const mergedCookiesArr = Object.keys(newCookies).map((k) => cookieToExport(newCookies[k]));
+  // phoneApply deleted cookies: keys in S_phone but absent from merged (including tombstone-blocked)
+  const phoneDeletedCookies = [];
+  for (const key of Object.keys(S_phone_cookies)) {
+    if (!Object.prototype.hasOwnProperty.call(newCookies, key)) {
+      const pc = S_phone_cookies[key];
+      phoneDeletedCookies.push({ name: pc.name, domain: pc.domain, path: pc.path });
+    }
+  }
   // storage: per origin set/delete
   const phoneStorageApply = {}; // origin -> { set, delete }
   // determine hasChanges for phone
@@ -903,6 +911,7 @@ async function handleV2Sync(body) {
     },
     phoneApply: {
       cookies: mergedCookiesArr,
+      deletedCookies: phoneDeletedCookies,
       storage: phoneApplyStorage,
       hasChanges,
     },
