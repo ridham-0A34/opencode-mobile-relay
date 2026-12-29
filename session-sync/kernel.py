@@ -768,7 +768,7 @@ def build_app(context, active_page_ref, token):
                     dn = str(d.get("name", "")).strip()
                     if not dn:
                         continue
-                    dd = str(d.get("domain") or domain or "").strip()
+                    dd = str(d.get("domain") or domain or "").strip().lstrip(".").lower()
                     dp = str(d.get("path") or "/").strip() or "/"
                     await context.clear_cookies(name=dn, domain=dd, path=dp)
             except TypeError:
@@ -857,8 +857,10 @@ def build_app(context, active_page_ref, token):
         try:
             try:
                 await tmp.goto(origin, wait_until="domcontentloaded", timeout=30000)
-            except Exception:
-                pass
+            except Exception as e:
+                raise RuntimeError(f"navigation to origin failed: {e}")
+            if not (str(tmp.url or "").startswith(origin.rstrip("/")) or str(tmp.url or "").startswith(origin)):
+                raise RuntimeError(f"origin mismatch after navigation: got {tmp.url}")
             if clear:
                 try:
                     await tmp.evaluate("() => { try { localStorage.clear(); } catch (e) {} }")

@@ -57,6 +57,12 @@ function matchesDomain(cookie, domain) {
 
 const pushed = new Map();
 const remoteCache = new Map();
+let syncLock = Promise.resolve();
+function withSyncLock(fn) {
+  const next = syncLock.then(() => fn(), () => fn());
+  syncLock = next.then(() => {}, () => {});
+  return next;
+}
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -316,22 +322,15 @@ async function fetchRemoteSnapshot(domain, authDomains) {
   const dedup = Array.from(new Set(domains));
   const cookieMap = {}; // key -> normalized cookie
   for (const d of dedup) {
-    try {
-      const r = await controlFetch('GET', `/cookies?domain=${encodeURIComponent(d)}`, undefined, 60000);
-      const cookies = Array.isArray(r.cookies) ? r.cookies : [];
-      for (const c of cookies) {
-        const nc = normCookie(c, d);
-        if (!nc) continue;
-        // only include if matches one of target domains? keep all returned
-        cookieMap[cookieKey(nc)] = nc;
-      }
-    } catch (e) {
-      // continue
+    const r = await controlFetch('GET', `/cookies?domain=${encodeURIComponent(d)}`, undefined, 60000);
+    const cookies = Array.isArray(r.cookies) ? r.cookies : [];
+    for (const c of cookies) {
+      const nc = normCookie(c, d);
+      if (!nc) continue;
+      cookieMap[cookieKey(nc)] = nc;
     }
   }
-  // storage_state
-  let storageState = null;
-  try { storageState = await controlFetch('GET', '/storage_state', undefined, 60000); } catch (e) { storageState = null; }
+  const storageState = await controlFetch('GET', '/storage_state', undefined, 60000);
   const storageMap = remoteStorageToMap(storageState); // origin->key->value
   // flatten to composite keys
   const flatStorage = {}; // composite -> value
@@ -345,39 +344,105 @@ async function fetchRemoteSnapshot(domain, authDomains) {
 }
 
 // ---------- Merge ----------
-function mergeCookies(Sp, Sr, Bp, Br, C) {
-  // Sp, Sr: key->cookie or undefined (absent). We'll pass maps of present keys.
-  // Bp, Br: baseline maps (present keys only) or null
-  // C: canonical map key->entry
+function tombstoneMap(tombstones) {
+  const m = {};
+  for (const t of (tombstones || [])) {
+    if (!t || !t.key) continue;
+    const key = t.kind === 'storage' ? `${t.origin}|${t.key}` : t.key;
+    const prev = m[key];
+    if (!prev || (t.deletedAt || 0) > (prev.deletedAt || 0)) m[key] = t;
+  }
+  return m;
+}
+
+function inheritCookieAttrs(phoneCookie, richer) {
+  if (!phoneCookie || !richer) return phoneCookie;
+  if (!eqValueDomainPath(phoneCookie, richer)) return phoneCookie;
+  const out = Object.assign({}, phoneCookie);
+  if (richer.httpOnly && !out.httpOnly) out.httpOnly = true;
+  if (richer.secure && !out.secure) out.secure = true;
+  if ((out.sameSite === null || out.sameSite === '' || out.sameSite === undefined) && richer.sameSite !== null && richer.sameSite !== undefined && String(richer.sameSite).trim() !== '') {
+    out.sameSite = richer.sameSite;
+  }
+  if ((out.expires === null || out.expires === undefined) && (richer.expires !== null && richer.expires !== undefined)) {
+    out.expires = richer.expires;
+  }
+  return out;
+}
+function eqValueDomainPath(a, b) {
+  if (!a || !b) return false;
+  return a.name === b.name && a.value === b.value &&
+    String(a.domain).toLowerCase() === String(b.domain).toLowerCase() &&
+    a.path === b.path;
+}
+
+function mergeCookies(Sp, Sr, Bp, Br, C, tombstones) {
   const bp = (Bp && Bp.cookies) ? Bp.cookies : {};
   const br = (Br && Br.cookies) ? Br.cookies : {};
   const cMap = C || {};
+  // attr inheritance: phone defaults never downgrade remote/canonical attrs
+  const SpWork = Object.assign({}, Sp || {});
+  for (const key of Object.keys(SpWork)) {
+    const richer = (Sr && Sr[key]) || cMap[key];
+    if (richer) SpWork[key] = inheritCookieAttrs(SpWork[key], richer);
+  }
+  // tombstone resurrection guard
+  const tmap = tombstoneMap(tombstones);
+  for (const key of Object.keys(SpWork)) {
+    const t = tmap[key];
+    if (!t) continue;
+    const baselineHas = Object.prototype.hasOwnProperty.call(bp, key) && bp[key] !== null && bp[key] !== undefined;
+    const baselineEqual = baselineHas && bp[key].name === SpWork[key].name && bp[key].value === SpWork[key].value && String(bp[key].domain).toLowerCase() === String(SpWork[key].domain).toLowerCase() && bp[key].path === SpWork[key].path;
+    if (baselineHas && baselineEqual) {
+      delete SpWork[key];
+    }
+  }
+  // For remote stale handling, build SrWork
+  const SrWork = Object.assign({}, Sr || {});
+  for (const key of Object.keys(SrWork)) {
+    const t = tmap[key];
+    if (!t) continue;
+    const baselineHas = Object.prototype.hasOwnProperty.call(br, key) && br[key] !== null && br[key] !== undefined;
+    const baselineEqual = baselineHas && br[key].name === SrWork[key].name && br[key].value === SrWork[key].value && String(br[key].domain).toLowerCase() === String(SrWork[key].domain).toLowerCase() && br[key].path === SrWork[key].path;
+    if (baselineHas && baselineEqual) delete SrWork[key];
+  }
+
   const keys = new Set();
-  Object.keys(Sp || {}).forEach((k) => keys.add(k));
-  Object.keys(Sr || {}).forEach((k) => keys.add(k));
+  Object.keys(SpWork).forEach((k) => keys.add(k));
+  Object.keys(SrWork).forEach((k) => keys.add(k));
   Object.keys(cMap).forEach((k) => keys.add(k));
   Object.keys(bp).forEach((k) => keys.add(k));
   Object.keys(br).forEach((k) => keys.add(k));
+  // tombstone keys also considered (deleted)
+  Object.keys(tmap).forEach((k) => keys.add(k));
 
-  const merged = {}; // key -> cookie entry or null (deleted)
+  const merged = {};
   let conflicts = 0;
-  const deletes = []; // keys deleted
+  const deletes = [];
+  const deletedValues = {};
   for (const key of keys) {
-    const inP = Object.prototype.hasOwnProperty.call(Sp || {}, key);
-    const inR = Object.prototype.hasOwnProperty.call(Sr || {}, key);
-    const pSnap = inP ? Sp[key] : null;
-    const rSnap = inR ? Sr[key] : null;
+    const inP = Object.prototype.hasOwnProperty.call(SpWork, key);
+    const inR = Object.prototype.hasOwnProperty.call(SrWork, key);
+    const pSnap = inP ? SpWork[key] : null;
+    const rSnap = inR ? SrWork[key] : null;
     const bP = Object.prototype.hasOwnProperty.call(bp, key) ? bp[key] : null;
     const bR = Object.prototype.hasOwnProperty.call(br, key) ? br[key] : null;
     const c = Object.prototype.hasOwnProperty.call(cMap, key) ? cMap[key] : null;
+    const t = tmap[key];
+
+    // tombstone guard: if tombstone exists and key absent from both observed sources, keep deleted
+    if (t && !inP && !inR) {
+      deletes.push(key);
+      deletedValues[key] = c || (t.value || null);
+      continue;
+    }
 
     const phoneChanged = !eqCookie(pSnap, bP);
     const remoteChanged = !eqCookie(rSnap, bR);
     const phoneDeleted = Object.prototype.hasOwnProperty.call(bp, key) && !inP && bp[key] !== null;
-    // Actually phoneDeleted if key present in baseline (bp has key) and absent now. Baseline stores present keys only, so hasOwnProperty means present. Good.
     const remoteDeleted = Object.prototype.hasOwnProperty.call(br, key) && !inR && br[key] !== null;
 
-    let result = undefined; // 'delete' or cookie
+    let result = undefined;
     let isConflict = false;
 
     if (phoneDeleted && remoteDeleted) {
@@ -387,7 +452,6 @@ function mergeCookies(Sp, Sr, Bp, Br, C) {
     } else if (remoteDeleted && !phoneChanged) {
       result = null;
     } else if (phoneDeleted && remoteChanged) {
-      // remote changed wins (re-add)
       result = inR ? rSnap : null;
     } else if (remoteDeleted && phoneChanged) {
       result = inP ? pSnap : null;
@@ -396,11 +460,9 @@ function mergeCookies(Sp, Sr, Bp, Br, C) {
     } else if (remoteChanged && !phoneChanged) {
       result = inR ? rSnap : null;
     } else if (phoneChanged && remoteChanged) {
-      // both changed: remote wins
       result = inR ? rSnap : (inP ? pSnap : null);
       if (inP && inR) isConflict = true;
     } else {
-      // neither changed
       if (c) result = c;
       else if (inP) result = pSnap;
       else if (inR) result = rSnap;
@@ -409,9 +471,8 @@ function mergeCookies(Sp, Sr, Bp, Br, C) {
 
     if (result === null) {
       deletes.push(key);
-      // tombstone handled by caller
+      deletedValues[key] = c || pSnap || rSnap || (t && t.value) || null;
     } else {
-      // attach metadata
       const entry = Object.assign({}, result);
       entry.updatedAt = Date.now();
       if (phoneChanged && !remoteChanged) entry.source = 'phone';
@@ -422,34 +483,61 @@ function mergeCookies(Sp, Sr, Bp, Br, C) {
     }
     if (isConflict) conflicts++;
   }
-  return { merged, conflicts, deletes };
+  return { merged, conflicts, deletes, deletedValues };
 }
 
-function mergeStorageFlat(SpFlat, SrFlat, BpFlat, BrFlat, CFlat) {
-  // flat composite key -> value (string) or undefined
+function mergeStorageFlat(SpFlat, SrFlat, BpFlat, BrFlat, CFlat, tombstones) {
   const bp = BpFlat || {};
   const br = BrFlat || {};
   const cMap = CFlat || {};
+  const tmap = tombstoneMap(tombstones);
+  // stale removal
+  const SpWork = Object.assign({}, SpFlat || {});
+  for (const key of Object.keys(SpWork)) {
+    const t = tmap[key];
+    if (!t) continue;
+    const baselineHas = Object.prototype.hasOwnProperty.call(bp, key) && bp[key] !== null && bp[key] !== undefined;
+    const baselineEqual = baselineHas && (bp[key] === SpWork[key]);
+    if (baselineHas && baselineEqual) delete SpWork[key];
+  }
+  const SrWork = Object.assign({}, SrFlat || {});
+  for (const key of Object.keys(SrWork)) {
+    const t = tmap[key];
+    if (!t) continue;
+    const baselineHas = Object.prototype.hasOwnProperty.call(br, key) && br[key] !== null && br[key] !== undefined;
+    const baselineEqual = baselineHas && (br[key] === SrWork[key]);
+    if (baselineHas && baselineEqual) delete SrWork[key];
+  }
+
   const keys = new Set();
-  Object.keys(SpFlat || {}).forEach((k) => keys.add(k));
-  Object.keys(SrFlat || {}).forEach((k) => keys.add(k));
+  Object.keys(SpWork).forEach((k) => keys.add(k));
+  Object.keys(SrWork).forEach((k) => keys.add(k));
   Object.keys(cMap).forEach((k) => keys.add(k));
   Object.keys(bp).forEach((k) => keys.add(k));
   Object.keys(br).forEach((k) => keys.add(k));
+  Object.keys(tmap).forEach((k) => keys.add(k));
 
-  const merged = {}; // composite -> value or null
+  const merged = {};
   let conflicts = 0;
   const deletes = [];
+  const deletedValues = {};
   for (const key of keys) {
-    const inP = Object.prototype.hasOwnProperty.call(SpFlat || {}, key);
-    const inR = Object.prototype.hasOwnProperty.call(SrFlat || {}, key);
-    const pSnap = inP ? SpFlat[key] : null;
-    const rSnap = inR ? SrFlat[key] : null;
+    const inP = Object.prototype.hasOwnProperty.call(SpWork, key);
+    const inR = Object.prototype.hasOwnProperty.call(SrWork, key);
+    const pSnap = inP ? SpWork[key] : null;
+    const rSnap = inR ? SrWork[key] : null;
     const bP = Object.prototype.hasOwnProperty.call(bp, key) ? bp[key] : null;
     const bR = Object.prototype.hasOwnProperty.call(br, key) ? br[key] : null;
     const c = Object.prototype.hasOwnProperty.call(cMap, key) ? cMap[key] : null;
+    const t = tmap[key];
 
-    const phoneChanged = !(pSnap === bP); // value equality (string)
+    if (t && !inP && !inR) {
+      deletes.push(key);
+      deletedValues[key] = c !== null && c !== undefined ? c : (t.value !== undefined ? t.value : null);
+      continue;
+    }
+
+    const phoneChanged = !(pSnap === bP);
     const remoteChanged = !(rSnap === bR);
     const phoneDeleted = Object.prototype.hasOwnProperty.call(bp, key) && !inP && bp[key] !== null;
     const remoteDeleted = Object.prototype.hasOwnProperty.call(br, key) && !inR && br[key] !== null;
@@ -472,11 +560,13 @@ function mergeStorageFlat(SpFlat, SrFlat, BpFlat, BrFlat, CFlat) {
       else if (inR) result = rSnap;
       else result = null;
     }
-    if (result === null) deletes.push(key);
-    else merged[key] = result;
+    if (result === null) {
+      deletes.push(key);
+      deletedValues[key] = c !== null && c !== undefined ? c : (pSnap !== null ? pSnap : (rSnap !== null ? rSnap : (t && t.value)));
+    } else merged[key] = result;
     if (isConflict) conflicts++;
   }
-  return { merged, conflicts, deletes };
+  return { merged, conflicts, deletes, deletedValues };
 }
 
 // ---------- Helpers to build snapshots from phone request ----------
@@ -579,14 +669,11 @@ async function handleV2Sync(body) {
   const B_phone = dState.baselines && dState.baselines.phone ? dState.baselines.phone : null;
   const B_remote = dState.baselines && dState.baselines.remote ? dState.baselines.remote : null;
 
+  const _tombstones = Array.isArray(dState.tombstones) ? dState.tombstones.slice() : [];
   // merge cookies
-  const cookieMerge = mergeCookies(S_phone_cookies, S_remote_cookies, B_phone, B_remote, C_cookies);
+  const cookieMerge = mergeCookies(S_phone_cookies, S_remote_cookies, B_phone, B_remote, C_cookies, _tombstones);
   // merge storage
-  const storageMerge = mergeStorageFlat(S_phone_flat, S_remote_flat_storage(remoteSnap, S_remote_storage_origin), B_phone ? flattenBaselineStorage(B_phone) : {}, B_remote ? flattenBaselineStorage(B_remote) : {}, C_storage_flat);
-  // Wait: S_remote_flat_storage should be remoteSnap.flatStorage already. Use that.
-  
-  // Actually redo storage merge with proper remote flat
-  const storageMerge2 = mergeStorageFlat(S_phone_flat, remoteSnap.flatStorage, B_phone ? flattenBaselineStorage(B_phone) : {}, B_remote ? flattenBaselineStorage(B_remote) : {}, C_storage_flat);
+  const storageMerge = mergeStorageFlat(S_phone_flat, remoteSnap.flatStorage, B_phone ? flattenBaselineStorage(B_phone) : {}, B_remote ? flattenBaselineStorage(B_remote) : {}, C_storage_flat, _tombstones);
 
   // Build merged cookie canonical entries
   const newCookies = {}; // key -> entry
@@ -595,30 +682,28 @@ async function handleV2Sync(body) {
   }
   // merged storage: unflatten composite -> origin->key->value
   const newStorage = {}; // origin -> { key: value }
-  for (const comp of Object.keys(storageMerge2.merged)) {
+  for (const comp of Object.keys(storageMerge.merged)) {
     const idx = comp.indexOf('|');
     // origin may contain no pipe? origin has :// but no pipe. composite = origin|key. split on first pipe after origin? origin doesn't contain pipe. key may contain pipe? unlikely. Use indexOf('|') after origin. origin ends before first '|'. 
     const pipeIdx = comp.indexOf('|');
     const originPart = comp.slice(0, pipeIdx);
     const keyPart = comp.slice(pipeIdx + 1);
-    const val = storageMerge2.merged[comp];
+    const val = storageMerge.merged[comp];
     if (val === null || val === undefined) continue;
     if (!newStorage[originPart]) newStorage[originPart] = {};
     newStorage[originPart][keyPart] = val;
   }
 
-  // tombstones
-  const tombstones = Array.isArray(dState.tombstones) ? dState.tombstones.slice() : [];
+  const tombstones = _tombstones.slice();
   const now = Date.now();
   for (const key of cookieMerge.deletes) {
-    // find cookie info for key? key = name|domain|path
-    tombstones.push({ kind: 'cookie', key, origin: null, deletedAt: now, source: 'merged' });
+    tombstones.push({ kind: 'cookie', key, origin: null, deletedAt: now, source: 'merged', value: (cookieMerge.deletedValues || {})[key] || null });
   }
-  for (const comp of storageMerge2.deletes) {
+  for (const comp of storageMerge.deletes) {
     const pipeIdx = comp.indexOf('|');
     const originPart = comp.slice(0, pipeIdx);
     const keyPart = comp.slice(pipeIdx + 1);
-    tombstones.push({ kind: 'storage', key: keyPart, origin: originPart, deletedAt: now, source: 'merged' });
+    tombstones.push({ kind: 'storage', key: keyPart, origin: originPart, deletedAt: now, source: 'merged', value: (storageMerge.deletedValues || {})[comp] });
   }
 
   // Apply to remote if applyRemote
@@ -757,7 +842,27 @@ async function handleV2Sync(body) {
     }
   }
   dState.storage = newStorageEntries;
-  dState.tombstones = tombstones.slice(-1000);
+  // prune tombstones safe: remove when key absent from both baselines
+  const bPhoneKeys = new Set(Object.keys((dState.baselines.phone && dState.baselines.phone.cookies) || {}));
+  const bRemoteKeys = new Set(Object.keys((dState.baselines.remote && dState.baselines.remote.cookies) || {}));
+  // storage baseline keys flattened
+  const bPhoneStorageKeys = new Set();
+  const bRemoteStorageKeys = new Set();
+  for (const o of Object.keys((dState.baselines.phone && dState.baselines.phone.storage) || {})) {
+    for (const k of Object.keys(dState.baselines.phone.storage[o] || {})) bPhoneStorageKeys.add(`${o}|${k}`);
+  }
+  for (const o of Object.keys((dState.baselines.remote && dState.baselines.remote.storage) || {})) {
+    for (const k of Object.keys(dState.baselines.remote.storage[o] || {})) bRemoteStorageKeys.add(`${o}|${k}`);
+  }
+  const pruned = tombstones.filter((t) => {
+    const key = t.kind === 'storage' ? `${t.origin}|${t.key}` : t.key;
+    if (t.kind === 'cookie') {
+      // keep if at least one baseline still has the key
+      return bPhoneKeys.has(key) || bRemoteKeys.has(key);
+    }
+    return bPhoneStorageKeys.has(key) || bRemoteStorageKeys.has(key);
+  });
+  dState.tombstones = pruned.slice(-1000);
   dState.updatedAt = now;
 
   // baselines
@@ -784,7 +889,6 @@ async function handleV2Sync(body) {
 
   const remoteActiveUrl = await remoteHealthUrl();
 
-  const mergedStorageKeys = Object.keys(C_storage_flat).length; // not right; count merged
   let mergedStorageCount = 0;
   for (const o of Object.keys(newStorage)) mergedStorageCount += Object.keys(newStorage[o]).length;
 
@@ -803,7 +907,7 @@ async function handleV2Sync(body) {
       hasChanges,
     },
     remoteApply,
-    conflicts: cookieMerge.conflicts + storageMerge2.conflicts,
+    conflicts: cookieMerge.conflicts + storageMerge.conflicts,
     counts: {
       mergedCookies: mergedCookiesArr.length,
       mergedStorageKeys: mergedStorageCount,
@@ -995,7 +1099,7 @@ async function handle(req, res) {
     if (!domain) { json(res, 400, { error: 'domain is required' }); return; }
     try {
       if (direction === 'phone-to-remote') {
-        const r = await handleV2Sync({ domain, authDomains: body.authDomains, origin: body.origin, phone: null, agent: true, applyRemote: true });
+        const r = await withSyncLock(() => handleV2Sync({ domain, authDomains: body.authDomains, origin: body.origin, phone: null, agent: true, applyRemote: true }));
         // include legacy shape
         json(res, 200, { ok: true, direction, ...r });
       } else if (direction === 'remote-to-phone') {
@@ -1024,7 +1128,7 @@ async function handle(req, res) {
       body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
     } catch { json(res, 400, { error: 'invalid json' }); return; }
     try {
-      const r = await handleV2Sync(body);
+      const r = await withSyncLock(() => handleV2Sync(body));
       json(res, 200, r);
     } catch (e) {
       const msg = String(e && e.message || e);

@@ -553,27 +553,18 @@ public class MainActivity extends Activity {
                         }
                         JSONObject paStorage = phoneApply.optJSONObject("storage");
                         if (paStorage != null) {
-                            // store pending for current origin apply
-                            boolean hasOrigin = false;
-                            String origin = null;
-                            try {
-                                if (body.optString("origin") != null && !body.optString("origin").equals("null")) origin = body.optString("origin");
-                            } catch (Exception ignored) {}
-                            // Apply if current origin matches one of paStorage origins
                             JSONArray names = paStorage.names();
                             if (names != null) {
                                 for (int i = 0; i < names.length(); i++) {
                                     String o = names.getString(i);
+                                    JSONObject spec = paStorage.optJSONObject(o);
                                     if (o.equals(currentUrl())) {
-                                        JSONObject spec = paStorage.optJSONObject(o);
+                                        // apply immediately and queue replay after reload
                                         pendingPhoneApplyStorage = spec;
                                         pendingPhoneApply = true;
-                                        hasOrigin = true;
+                                        applyLocalStorageToPhone(spec);
                                     }
                                 }
-                            }
-                            if (!hasOrigin) {
-                                // apply directly for matching origin? skip
                             }
                         }
                         boolean hasChanges = phoneApply.optBoolean("hasChanges", false);
