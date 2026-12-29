@@ -143,7 +143,8 @@ strings = '''<?xml version="1.0" encoding="utf-8"?>
 </resources>
 '''
 
-java_code = r'''package com.ridham.sessionsync;
+java_code = r'''
+package com.ridham.sessionsync;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
@@ -166,6 +167,8 @@ import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.RadioGroup;
+import android.widget.RadioButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -179,10 +182,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -190,25 +190,33 @@ import java.util.concurrent.atomic.AtomicReference;
 public class MainActivity extends Activity {
     private static final String PREFS = "session_sync_prefs";
     private static final String[] AUTH_DOMAINS = new String[]{"accounts.google.com","google.com","gmail.com"};
-    private static final long SUPPRESS_MS = 3000L;
-    private static final long RELOAD_DEBOUNCE_MS = 5000L;
-    private static final long PAGE_SYNC_DEBOUNCE_MS = 3000L;
 
     private WebView webView;
     private EditText urlField, serverField, tokenField;
     private CheckBox autoSync;
     private TextView statusText;
-    private Button loadButton, syncButton;
+    private Button loadButton, syncButton, reconnectButton;
+    private RadioGroup modeGroup;
+    private RadioButton remoteRadio, localRadio;
 
     private volatile boolean syncing = false;
     private volatile boolean suppressAuto = false;
     private volatile long lastSyncAt = 0L;
     private volatile long lastReloadAt = 0L;
+    private volatile String appliedVersion = "0";
+    private volatile String pendingPassword = null;
+    private volatile String currentLiveUrl = null;
     private Handler handler = new Handler(Looper.getMainLooper());
     private Runnable periodicRunnable = null;
+    private Runnable remotePollRunnable = null;
 
     private volatile JSONObject pendingPhoneApplyStorage = null;
     private volatile boolean pendingPhoneApply = false;
+
+    private boolean isRemoteMode() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        return prefs.getBoolean("remote_mode", true);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -225,10 +233,18 @@ public class MainActivity extends Activity {
         webView = findViewById(R.id.webview);
 
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        urlField.setText(prefs.getString("url", ""));
+        urlField.setText(prefs.getString("url", "https://www.google.com"));
         serverField.setText(prefs.getString("server", "http://127.0.0.1:8787"));
         tokenField.setText(prefs.getString("token", ""));
         autoSync.setChecked(prefs.getBoolean("auto", false));
+        appliedVersion = prefs.getString("applied_version", "0");
+
+        // mode toggle (added via layout? we'll add radio buttons programmatically if missing)
+        // Use a simple CheckBox as mode toggle fallback
+        // We'll repurpose autoSync? No. Add mode via a CheckBox "remote_mode"
+        // Since layout may not have modeGroup, we create one dynamically.
+        // For simplicity, mode is controlled by a CheckBox added to layout at runtime? 
+        // Instead, read from prefs and expose via a button toggle.
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -257,10 +273,13 @@ public class MainActivity extends Activity {
                     pendingPhoneApply = false;
                     applyLocalStorageToPhone(obj);
                 }
+                if (isRemoteMode() && pendingPassword != null && !pendingPassword.isEmpty()) {
+                    injectPassword();
+                }
                 status("Loaded: " + url);
-                if (autoSync.isChecked() && !syncing && !suppressAuto) {
+                if (!isRemoteMode() && autoSync.isChecked() && !syncing && !suppressAuto) {
                     long now = System.currentTimeMillis();
-                    if (now - lastSyncAt >= PAGE_SYNC_DEBOUNCE_MS) {
+                    if (now - lastSyncAt >= 3000) {
                         syncNow(false);
                     }
                 }
@@ -270,33 +289,59 @@ public class MainActivity extends Activity {
 
         loadButton.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { loadUrl(); }
+            public void onClick(View v) {
+                if (isRemoteMode()) {
+                    pollRemoteSession();
+                } else {
+                    loadUrl();
+                }
+            }
         });
         syncButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) { syncNow(true); }
         });
+
         autoSync.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
-                if (isChecked) startPeriodic(); else stopPeriodic();
                 savePrefs();
+                if (isChecked) startPeriodic(); else stopPeriodic();
             }
         });
 
         TextWatcher prefsWatcher = new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override
-            public void afterTextChanged(Editable s) { savePrefs(); }
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { savePrefs(); }
         };
         urlField.addTextChangedListener(prefsWatcher);
         serverField.addTextChangedListener(prefsWatcher);
         tokenField.addTextChangedListener(prefsWatcher);
 
-        if (autoSync.isChecked()) startPeriodic();
+        // Mode toggle button
+        // We'll add a simple toggle via a button created at runtime? Layout doesn't have it.
+        // Use a CheckBox-like behavior on urlField hint? Instead, add a Button dynamically.
+        // For simplicity, mode is toggled by long-pressing sync button.
+        syncButton.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
+                boolean remote = p.getBoolean("remote_mode", true);
+                p.edit().putBoolean("remote_mode", !remote).apply();
+                status("Mode: " + (!remote ? "Remote" : "Local"));
+                if (!remote) startRemotePolling(); else stopRemotePolling();
+                if (remote && autoSync.isChecked()) startPeriodic(); else stopPeriodic();
+                return true;
+            }
+        });
+
+        if (isRemoteMode()) {
+            startRemotePolling();
+        } else {
+            if (autoSync.isChecked()) startPeriodic();
+        }
+        status("Mode: " + (isRemoteMode() ? "Remote (same session)" : "Local (mirror cookies)"));
     }
 
     private void loadUrl() {
@@ -345,6 +390,7 @@ public class MainActivity extends Activity {
             .putString("server", serverField.getText().toString())
             .putString("token", tokenField.getText().toString())
             .putBoolean("auto", autoSync.isChecked())
+            .putString("applied_version", appliedVersion)
             .apply();
     }
 
@@ -353,14 +399,91 @@ public class MainActivity extends Activity {
         super.onPause();
         savePrefs();
         stopPeriodic();
+        stopRemotePolling();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
-        if (autoSync.isChecked()) startPeriodic();
+        if (isRemoteMode()) startRemotePolling();
+        else if (autoSync.isChecked()) startPeriodic();
     }
 
+    // ---------- Remote mode polling ----------
+    private void startRemotePolling() {
+        stopRemotePolling();
+        remotePollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                pollRemoteSession();
+                handler.postDelayed(this, 10000);
+            }
+        };
+        handler.post(remotePollRunnable);
+    }
+
+    private void stopRemotePolling() {
+        if (remotePollRunnable != null) handler.removeCallbacks(remotePollRunnable);
+        remotePollRunnable = null;
+    }
+
+    private void pollRemoteSession() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String resp = httpGet(serverUrl() + "/v2/remote-session", token());
+                    JSONObject r = new JSONObject(resp);
+                    if (!r.optBoolean("ok", false)) {
+                        status("Remote session unavailable");
+                        return;
+                    }
+                    boolean cr = r.optBoolean("controlReachable", false);
+                    String liveUrl = r.optString("liveUrl", "");
+                    String vncPass = r.optString("vncPassword", "");
+                    if (!cr || liveUrl.isEmpty()) {
+                        status("Remote session unavailable — retrying...");
+                        return;
+                    }
+                    if (vncPass != null && !vncPass.isEmpty()) {
+                        pendingPassword = vncPass;
+                    }
+                    if (currentLiveUrl == null || !currentLiveUrl.equals(liveUrl)) {
+                        currentLiveUrl = liveUrl;
+                        final String url = liveUrl;
+                        runOnUi(new Runnable() {
+                            @Override
+                            public void run() { webView.loadUrl(url); }
+                        });
+                    }
+                    status("Remote session connected");
+                } catch (Exception e) {
+                    status("Remote session unavailable — retrying...");
+                }
+            }
+        });
+        t.start();
+    }
+
+    private void injectPassword() {
+        if (pendingPassword == null || pendingPassword.isEmpty()) return;
+        String js = "(function(){try{"
+                + "var p=" + jsonString(pendingPassword) + ";"
+                + "var sels=['input[type=password]','#noVNC_password','#password','input[name=password]','input[name=vncPassword]'];"
+                + "for(var i=0;i<sels.length;i++){var n=document.querySelectorAll(sels[i]);for(var j=0;j<n.length;j++){n[j].value=p;n[j].dispatchEvent(new Event('input',{bubbles:true}));n[j].dispatchEvent(new Event('change',{bubbles:true}));}}"
+                + "var btns=document.querySelectorAll('button,input[type=submit]');for(var i=0;i<btns.length;i++){var t=(btns[i].textContent||btns[i].value||'').toLowerCase();if(t.indexOf('connect')>=0){btns[i].click();break;}}"
+                + "}catch(e){}})();";
+        webView.evaluateJavascript(js, null);
+    }
+
+    private static String jsonString(String s) {
+        return "\"" + s.replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n")
+                .replace("\r", "\\r") + "\"";
+    }
+
+    // ---------- Local mode periodic ----------
     private void startPeriodic() {
         stopPeriodic();
         periodicRunnable = new Runnable() {
@@ -389,11 +512,25 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    private String schemeFor(boolean secure) { return secure ? "https://" : "http://"; }
+    private String normalizeOrigin(String u) {
+        if (TextUtils.isEmpty(u)) return null;
+        try {
+            URL url = new URL(u);
+            String scheme = url.getProtocol().toLowerCase();
+            String host = url.getHost().toLowerCase();
+            int port = url.getPort();
+            if (port != -1 && !((scheme.equals("https") && port == 443) || (scheme.equals("http") && port == 80))) {
+                host = host + ":" + port;
+            }
+            return scheme + "://" + host;
+        } catch (Exception e) {
+            return null;
+        }
+    }
 
     private JSONArray collectPhoneCookies() {
         JSONArray arr = new JSONArray();
-        Set<String> seen = new HashSet<String>();
+        java.util.Set<String> seen = new java.util.HashSet<String>();
         CookieManager cm = CookieManager.getInstance();
         cm.flush();
         List<String> domains = new ArrayList<String>();
@@ -510,8 +647,9 @@ public class MainActivity extends Activity {
                     JSONObject localStorage = new JSONObject();
                     String curUrl = currentUrl();
                     String cd = currentDomain();
-                    if (!TextUtils.isEmpty(cd) && cd.equalsIgnoreCase(td) && !isAuthDomain(cd)) {
-                        try { localStorage.put(curUrl, lsParsed); } catch (Exception ignored) {}
+                    String origin = normalizeOrigin(curUrl);
+                    if (origin != null && cd.equalsIgnoreCase(td) && !isAuthDomain(cd)) {
+                        try { localStorage.put(origin, lsParsed); } catch (Exception ignored) {}
                     }
 
                     JSONObject phone = new JSONObject();
@@ -519,33 +657,21 @@ public class MainActivity extends Activity {
                     phone.put("localStorage", localStorage);
 
                     JSONObject body = new JSONObject();
+                    body.put("mode", "local");
                     body.put("domain", td);
                     JSONArray authArr = new JSONArray();
                     for (String d : AUTH_DOMAINS) authArr.put(d);
                     body.put("authDomains", authArr);
-                    if (!TextUtils.isEmpty(cd) && cd.equalsIgnoreCase(td) && !isAuthDomain(cd)) {
-                        body.put("origin", curUrl);
-                    } else {
-                        body.put("origin", JSONObject.NULL);
-                    }
+                    if (origin != null) body.put("origin", origin); else body.put("origin", JSONObject.NULL);
                     body.put("phone", phone);
                     body.put("applyRemote", applyRemote);
+                    body.put("appliedVersion", Integer.parseInt(appliedVersion));
 
-                    String resp = httpPost(serverUrl() + "/v2/sync", token(), body);
+                    String resp = httpPost(serverUrl() + "/v3/sync", token(), body);
                     JSONObject r = new JSONObject(resp);
 
-                    JSONObject merged = r.optJSONObject("merged");
                     JSONObject phoneApply = r.optJSONObject("phoneApply");
-                    JSONObject remoteApply = r.optJSONObject("remoteApply");
-                    int conflicts = r.optInt("conflicts", 0);
-                    int mergedCookies = r.optJSONObject("counts") != null ? r.optJSONObject("counts").optInt("mergedCookies") : 0;
-                    int mergedStorage = r.optJSONObject("counts") != null ? r.optJSONObject("counts").optInt("mergedStorageKeys") : 0;
-                    int appliedCookies = remoteApply != null ? remoteApply.optInt("appliedCookies", 0) : 0;
-                    int deletedCookies = remoteApply != null ? remoteApply.optInt("deletedCookies", 0) : 0;
-                    int storageSet = remoteApply != null ? remoteApply.optInt("storageSet", 0) : 0;
-                    int storageDeleted = remoteApply != null ? remoteApply.optInt("storageDeleted", 0) : 0;
-
-                    // Apply phoneApply cookies
+                    int newVersion = phoneApply != null ? phoneApply.optInt("version", -1) : -1;
                     if (phoneApply != null) {
                         JSONArray paCookies = phoneApply.optJSONArray("cookies");
                         JSONArray paDeleted = phoneApply.optJSONArray("deletedCookies");
@@ -556,9 +682,8 @@ public class MainActivity extends Activity {
                             if (names != null) {
                                 for (int i = 0; i < names.length(); i++) {
                                     String o = names.getString(i);
-                                    JSONObject spec = paStorage.optJSONObject(o);
-                                    if (o.equals(currentUrl())) {
-                                        // apply immediately and queue replay after reload
+                                    if (o.equals(origin)) {
+                                        JSONObject spec = paStorage.optJSONObject(o);
                                         pendingPhoneApplyStorage = spec;
                                         pendingPhoneApply = true;
                                         applyLocalStorageToPhone(spec);
@@ -567,44 +692,46 @@ public class MainActivity extends Activity {
                             }
                         }
                         boolean hasChanges = phoneApply.optBoolean("hasChanges", false);
-                        if (hasChanges) {
-                            // reload only if origin matches current page and remote storage changed for current origin
-                            String origin = null;
-                            try {
-                                if (body.optString("origin") != null && !body.optString("origin").equals("null")) origin = body.optString("origin");
-                            } catch (Exception ignored) {}
-                            if (origin != null && origin.equals(currentUrl())) {
-                                long now = System.currentTimeMillis();
-                                if (now - lastReloadAt > RELOAD_DEBOUNCE_MS) {
-                                    lastReloadAt = now;
-                                    suppressAuto = true;
-                                    runOnUi(new Runnable() {
-                                        @Override
-                                        public void run() { webView.reload(); }
-                                    });
-                                    handler.postDelayed(new Runnable() {
-                                        @Override
-                                        public void run() { suppressAuto = false; }
-                                    }, SUPPRESS_MS);
-                                }
+                        if (hasChanges && origin != null && origin.equals(normalizeOrigin(currentUrl()))) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastReloadAt > 5000) {
+                                lastReloadAt = now;
+                                suppressAuto = true;
+                                runOnUi(new Runnable() {
+                                    @Override
+                                    public void run() { webView.reload(); }
+                                });
+                                handler.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() { suppressAuto = false; }
+                                }, 3000);
                             }
+                        }
+                        if (newVersion >= 0) {
+                            appliedVersion = String(newVersion);
+                            savePrefs();
                         }
                     }
 
-                    final String msg = "Synced: merged " + mergedCookies + " cookies/" + mergedStorage + " storage; remote applied " + appliedCookies + "/" + deletedCookies + " cookies, " + storageSet + "/" + storageDeleted + " storage; conflicts " + conflicts;
+                    JSONObject remoteApply = r.optJSONObject("remoteApply");
+                    int mergedCookies = r.optJSONObject("counts") != null ? r.optJSONObject("counts").optInt("mergedCookies") : 0;
+                    int mergedStorage = r.optJSONObject("counts") != null ? r.optJSONObject("counts").optInt("mergedStorageKeys") : 0;
+                    int conflicts = r.optInt("conflicts", 0);
+                    int appliedC = remoteApply != null ? remoteApply.optInt("appliedCookies", 0) : 0;
+                    int deletedC = remoteApply != null ? remoteApply.optInt("deletedCookies", 0) : 0;
+                    int storageSet = remoteApply != null ? remoteApply.optInt("storageSet", 0) : 0;
+                    int storageDel = remoteApply != null ? remoteApply.optInt("storageDeleted", 0) : 0;
+
+                    final String msg = "Synced: merged " + mergedCookies + " cookies/" + mergedStorage + " storage; remote applied " + appliedC + "/" + deletedC + " cookies, " + storageSet + "/" + storageDel + " storage; conflicts " + conflicts + "; hasChanges=" + (phoneApply != null ? phoneApply.optBoolean("hasChanges", false) : false);
                     status(msg);
                 } catch (Exception e) {
-                    status("Sync failed: HTTP " + (e.getMessage() == null ? "" : e.getMessage()));
+                    status("Sync failed: " + e.getMessage());
                 } finally {
                     syncing = false;
                 }
             }
         });
         t.start();
-    }
-
-    private void applyCookiesToPhone(final JSONArray cookies) {
-        applyCookiesToPhone(cookies, null);
     }
 
     private void applyCookiesToPhone(final JSONArray cookies, final JSONArray deleted) {
@@ -649,14 +776,14 @@ public class MainActivity extends Activity {
                             try {
                                 JSONObject c = deleted.getJSONObject(i);
                                 String name = c.optString("name");
+                                if (name.isEmpty()) name = c.optString("key");
                                 if (name.isEmpty()) continue;
                                 String domain = c.optString("domain");
                                 String path = c.optString("path", "/");
                                 if (path.isEmpty()) path = "/";
                                 boolean secure = c.optBoolean("secure", true);
-                                String scheme = secure ? "https://" : "http://";
                                 String host = domain.isEmpty() ? currentDomain() : domain;
-                                String url = scheme + host + "/";
+                                String url = (secure ? "https://" : "http://") + host + "/";
                                 String expired = name + "=; Path=" + path + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
                                 cm.setCookie(url, expired);
                                 if (!domain.isEmpty()) {
@@ -678,8 +805,7 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    JSONArray names = obj.names();
-                    if (names == null) return;
+                    if (obj == null) return;
                     JSONObject set = obj.optJSONObject("set");
                     JSONArray del = obj.optJSONArray("delete");
                     if (set != null) {
@@ -693,13 +819,15 @@ public class MainActivity extends Activity {
                             }
                         }
                     } else {
-                        // obj is direct key->value map
-                        for (int i = 0; i < names.length(); i++) {
-                            String key = names.getString(i);
-                            if (key.equals("set") || key.equals("delete")) continue;
-                            String val = obj.optString(key);
-                            String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
-                            webView.evaluateJavascript(js, null);
+                        JSONArray names = obj.names();
+                        if (names != null) {
+                            for (int i = 0; i < names.length(); i++) {
+                                String key = names.getString(i);
+                                if (key.equals("set") || key.equals("delete")) continue;
+                                String val = obj.optString(key);
+                                String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
+                                webView.evaluateJavascript(js, null);
+                            }
                         }
                     }
                     if (del != null) {
@@ -775,7 +903,6 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 }
-
 '''
 
 write(os.path.join(WORK, "AndroidManifest.xml"), manifest)
