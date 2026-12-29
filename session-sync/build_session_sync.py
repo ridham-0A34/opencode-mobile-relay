@@ -30,7 +30,9 @@ for p in (WORK,SRC,RES,GEN,CLASSES,DEX): ensure_dir(p)
 
 manifest = '''<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.ridham.sessionsync">
+    package="com.ridham.sessionsync"
+    android:versionCode="31"
+    android:versionName="3.1">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -137,6 +139,33 @@ layout = '''<?xml version="1.0" encoding="utf-8"?>
             android:text="Sync now" />
     </LinearLayout>
 
+    <LinearLayout
+        android:id="@+id/remote_toolbar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <Button android:id="@+id/back_button" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Back" />
+        <Button android:id="@+id/forward_button" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Forward" />
+        <Button android:id="@+id/reload_button" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Reload" />
+        <Button android:id="@+id/tabs_button" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Tabs" />
+    </LinearLayout>
+
+    <FrameLayout
+        android:id="@+id/tabs_panel"
+        android:layout_width="match_parent"
+        android:layout_height="200dp"
+        android:visibility="gone">
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:orientation="vertical">
+            <Button android:id="@+id/tabs_close_button" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Close" />
+            <ScrollView android:layout_width="match_parent" android:layout_height="match_parent">
+                <LinearLayout android:id="@+id/tabs_container" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" />
+            </ScrollView>
+        </LinearLayout>
+    </FrameLayout>
+
     <TextView
         android:id="@+id/status_text"
         android:layout_width="match_parent"
@@ -214,6 +243,9 @@ public class MainActivity extends Activity {
     private CheckBox autoSync;
     private TextView statusText;
     private Button loadButton, syncButton, reconnectButton;
+    private Button backButton, forwardButton, reloadButton, tabsButton, tabsCloseButton;
+    private View remoteToolbar, tabsPanel;
+    private LinearLayout tabsContainer;
     private RadioGroup modeGroup;
     private RadioButton remoteRadio, localRadio;
     private Runnable passwordRetryRunnable = null;
@@ -251,6 +283,14 @@ public class MainActivity extends Activity {
         loadButton = findViewById(R.id.load_button);
         syncButton = findViewById(R.id.sync_button);
         webView = findViewById(R.id.webview);
+        remoteToolbar = findViewById(R.id.remote_toolbar);
+        tabsPanel = findViewById(R.id.tabs_panel);
+        backButton = findViewById(R.id.back_button);
+        forwardButton = findViewById(R.id.forward_button);
+        reloadButton = findViewById(R.id.reload_button);
+        tabsButton = findViewById(R.id.tabs_button);
+        tabsCloseButton = findViewById(R.id.tabs_close_button);
+        tabsContainer = findViewById(R.id.tabs_container);
         modeGroup = findViewById(R.id.mode_group);
         remoteRadio = findViewById(R.id.mode_remote);
         localRadio = findViewById(R.id.mode_local);
@@ -326,6 +366,22 @@ public class MainActivity extends Activity {
         syncButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) { syncNow(true); }
+        });
+
+        if (backButton != null) backButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { remoteAction("back"); }
+        });
+        if (forwardButton != null) forwardButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { remoteAction("forward"); }
+        });
+        if (reloadButton != null) reloadButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { remoteAction("reload"); }
+        });
+        if (tabsButton != null) tabsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openTabsPanel(); }
+        });
+        if (tabsCloseButton != null) tabsCloseButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { closeTabsPanel(); }
         });
 
         autoSync.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
@@ -414,6 +470,8 @@ public class MainActivity extends Activity {
         if (loadButton != null) loadButton.setVisibility(localVis);
         if (syncButton != null) syncButton.setVisibility(localVis);
         if (autoSync != null) autoSync.setVisibility(localVis);
+        if (remoteToolbar != null) remoteToolbar.setVisibility(remote ? View.VISIBLE : View.GONE);
+        if (tabsPanel != null && !remote) tabsPanel.setVisibility(View.GONE);
     }
 
     private void savePrefs() {
@@ -433,6 +491,8 @@ public class MainActivity extends Activity {
         savePrefs();
         stopPeriodic();
         stopRemotePolling();
+        stopTabsPolling();
+        tabsOpen = false;
     }
 
     @Override
@@ -939,6 +999,162 @@ public class MainActivity extends Activity {
             okRef.set(Boolean.FALSE);
             done.countDown();
         }
+    }
+
+
+    private volatile boolean tabsOpen = false;
+    private Runnable tabsPollRunnable = null;
+
+    private void remoteAction(final String action) {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("action", action);
+                    String resp = httpPost(serverUrl() + "/v2/remote-action", token(), body);
+                    JSONObject r = new JSONObject(resp);
+                    String title = r.optString("title", "");
+                    String host = r.optString("host", "");
+                    status("Remote: " + action + " — " + title + " " + host);
+                } catch (Exception e) {
+                    status("Remote navigation failed — retrying");
+                }
+            }
+        });
+        t.start();
+    }
+
+    private void openTabsPanel() {
+        runOnUi(new Runnable() {
+            @Override
+            public void run() {
+                if (tabsPanel != null) tabsPanel.setVisibility(View.VISIBLE);
+                tabsOpen = true;
+                fetchTabs();
+                startTabsPolling();
+            }
+        });
+    }
+
+    private void closeTabsPanel() {
+        tabsOpen = false;
+        stopTabsPolling();
+        runOnUi(new Runnable() {
+            @Override
+            public void run() {
+                if (tabsPanel != null) tabsPanel.setVisibility(View.GONE);
+            }
+        });
+    }
+
+    private void fetchTabs() {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String resp = httpGet(serverUrl() + "/v2/remote-tabs", token());
+                    JSONObject r = new JSONObject(resp);
+                    JSONArray tabs = r.optJSONArray("tabs");
+                    final List<String[]> rows = new ArrayList<String[]>();
+                    if (tabs != null) {
+                        for (int i = 0; i < tabs.length(); i++) {
+                            JSONObject tb = tabs.getJSONObject(i);
+                            rows.add(new String[]{String.valueOf(tb.optInt("index")), tb.optString("title",""), tb.optString("host",""), tb.optBoolean("active",false) ? "[active]" : ""});
+                        }
+                    }
+                    runOnUi(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (tabsContainer == null) return;
+                            tabsContainer.removeAllViews();
+                            if (rows.isEmpty()) {
+                                TextView tv = new TextView(MainActivity.this);
+                                tv.setText("No remote tabs");
+                                tabsContainer.addView(tv);
+                                return;
+                            }
+                            for (final String[] row : rows) {
+                                LinearLayout ll = new LinearLayout(MainActivity.this);
+                                ll.setOrientation(LinearLayout.HORIZONTAL);
+                                TextView t1 = new TextView(MainActivity.this);
+                                t1.setText(row[1] + " " + row[3]);
+                                TextView t2 = new TextView(MainActivity.this);
+                                t2.setText(row[2]);
+                                ll.addView(t1);
+                                ll.addView(t2);
+                                ll.setOnClickListener(new View.OnClickListener() {
+                                    @Override
+                                    public void onClick(View v) {
+                                        switchTab(Integer.parseInt(row[0]));
+                                    }
+                                });
+                                tabsContainer.addView(ll);
+                            }
+                        }
+                    });
+                } catch (Exception e) {
+                    status("Remote tabs unavailable");
+                }
+            }
+        });
+        t.start();
+    }
+
+    private void switchTab(final int index) {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("action", "switch");
+                    body.put("index", index);
+                    httpPost(serverUrl() + "/v2/remote-tabs", token(), body);
+                    status("Switched tab");
+                    closeTabsPanel();
+                    fetchTabs();
+                } catch (Exception e) {
+                    status("Remote tabs unavailable");
+                }
+            }
+        });
+        t.start();
+    }
+
+    private void startTabsPolling() {
+        stopTabsPolling();
+        tabsPollRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (tabsOpen) {
+                    fetchTabs();
+                    handler.postDelayed(this, 5000);
+                }
+            }
+        };
+        handler.postDelayed(tabsPollRunnable, 5000);
+    }
+
+    private void stopTabsPolling() {
+        if (tabsPollRunnable != null) handler.removeCallbacks(tabsPollRunnable);
+        tabsPollRunnable = null;
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (tabsOpen) {
+            closeTabsPanel();
+            return;
+        }
+        if (isRemoteMode()) {
+            remoteAction("back");
+            return;
+        }
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+            return;
+        }
+        super.onBackPressed();
     }
 
     private void status(final String s) {
