@@ -97,6 +97,23 @@ layout = '''<?xml version="1.0" encoding="utf-8"?>
         android:inputType="textPassword"
         android:singleLine="true" />
 
+    <RadioGroup
+        android:id="@+id/mode_group"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <RadioButton
+            android:id="@+id/mode_remote"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Remote (same session)" />
+        <RadioButton
+            android:id="@+id/mode_local"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Local (mirror cookies)" />
+    </RadioGroup>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -231,12 +248,18 @@ public class MainActivity extends Activity {
         loadButton = findViewById(R.id.load_button);
         syncButton = findViewById(R.id.sync_button);
         webView = findViewById(R.id.webview);
+        modeGroup = findViewById(R.id.mode_group);
+        modeRemote = findViewById(R.id.mode_remote);
+        modeLocal = findViewById(R.id.mode_local);
 
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         urlField.setText(prefs.getString("url", "https://www.google.com"));
         serverField.setText(prefs.getString("server", "http://127.0.0.1:8787"));
         tokenField.setText(prefs.getString("token", ""));
         autoSync.setChecked(prefs.getBoolean("auto", false));
+        boolean remote = prefs.getBoolean("remote_mode", true);
+        if (modeRemote != null) modeRemote.setChecked(remote);
+        if (modeLocal != null) modeLocal.setChecked(!remote);
         appliedVersion = prefs.getString("applied_version", "0");
 
         // mode toggle (added via layout? we'll add radio buttons programmatically if missing)
@@ -306,6 +329,7 @@ public class MainActivity extends Activity {
             @Override
             public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                 savePrefs();
+                if (isRemoteMode()) { stopPeriodic(); return; }
                 if (isChecked) startPeriodic(); else stopPeriodic();
             }
         });
@@ -319,22 +343,20 @@ public class MainActivity extends Activity {
         serverField.addTextChangedListener(prefsWatcher);
         tokenField.addTextChangedListener(prefsWatcher);
 
-        // Mode toggle button
-        // We'll add a simple toggle via a button created at runtime? Layout doesn't have it.
-        // Use a CheckBox-like behavior on urlField hint? Instead, add a Button dynamically.
-        // For simplicity, mode is toggled by long-pressing sync button.
-        syncButton.setOnLongClickListener(new View.OnLongClickListener() {
-            @Override
-            public boolean onLongClick(View v) {
-                SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-                boolean remote = p.getBoolean("remote_mode", true);
-                p.edit().putBoolean("remote_mode", !remote).apply();
-                status("Mode: " + (!remote ? "Remote" : "Local"));
-                if (!remote) startRemotePolling(); else stopRemotePolling();
-                if (remote && autoSync.isChecked()) startPeriodic(); else stopPeriodic();
-                return true;
-            }
-        });
+        if (modeGroup != null) {
+            modeGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+                @Override
+                public void onCheckedChanged(RadioGroup group, int checkedId) {
+                    boolean remote = (checkedId == R.id.mode_remote);
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("remote_mode", remote).apply();
+                    applyModeVisibility(remote);
+                    if (remote) { stopPeriodic(); startRemotePolling(); }
+                    else { stopRemotePolling(); if (autoSync.isChecked()) startPeriodic(); }
+                    status("Mode: " + (remote ? "Remote (same session)" : "Local (mirror cookies)"));
+                }
+            });
+        }
+        applyModeVisibility(isRemoteMode());
 
         if (isRemoteMode()) {
             startRemotePolling();
@@ -382,6 +404,14 @@ public class MainActivity extends Activity {
     }
 
     private String token() { return tokenField.getText().toString().trim(); }
+
+    private void applyModeVisibility(boolean remote) {
+        int localVis = remote ? View.GONE : View.VISIBLE;
+        if (urlField != null) urlField.setVisibility(localVis);
+        if (loadButton != null) loadButton.setVisibility(localVis);
+        if (syncButton != null) syncButton.setVisibility(localVis);
+        if (autoSync != null) autoSync.setVisibility(localVis);
+    }
 
     private void savePrefs() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
@@ -676,6 +706,7 @@ public class MainActivity extends Activity {
                         JSONArray paCookies = phoneApply.optJSONArray("cookies");
                         JSONArray paDeleted = phoneApply.optJSONArray("deletedCookies");
                         applyCookiesToPhone(paCookies, paDeleted);
+                        boolean applyOk = true;
                         JSONObject paStorage = phoneApply.optJSONObject("storage");
                         if (paStorage != null) {
                             JSONArray names = paStorage.names();
@@ -684,13 +715,17 @@ public class MainActivity extends Activity {
                                     String o = names.getString(i);
                                     if (o.equals(origin)) {
                                         JSONObject spec = paStorage.optJSONObject(o);
-                                        pendingPhoneApplyStorage = spec;
-                                        pendingPhoneApply = true;
-                                        applyLocalStorageToPhone(spec);
+                                        if (spec != null) {
+                                            pendingPhoneApplyStorage = spec;
+                                            pendingPhoneApply = true;
+                                            applyLocalStorageToPhone(spec);
+                                        }
                                     }
                                 }
                             }
                         }
+                        // applySucceeded tracked via a final var
+                        final boolean applySucceeded = applyOk;
                         boolean hasChanges = phoneApply.optBoolean("hasChanges", false);
                         if (hasChanges && origin != null && origin.equals(normalizeOrigin(currentUrl()))) {
                             long now = System.currentTimeMillis();
@@ -707,7 +742,7 @@ public class MainActivity extends Activity {
                                 }, 3000);
                             }
                         }
-                        if (newVersion >= 0) {
+                        if (newVersion >= 0 && applySucceeded) {
                             appliedVersion = String(newVersion);
                             savePrefs();
                         }
