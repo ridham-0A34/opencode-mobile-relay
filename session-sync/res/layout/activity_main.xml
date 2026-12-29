@@ -13,27 +13,33 @@
         android:inputType="textUri"
         android:singleLine="true" />
 
-    <LinearLayout
+    <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="horizontal">
-        <EditText
-            android:id="@+id/server_field"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:hint="Relay server URL"
-            android:inputType="textUri"
-            android:singleLine="true" />
-        <EditText
-            android:id="@+id/token_field"
-            android:layout_width="0dp"
-            android:layout_height="wrap_content"
-            android:layout_weight="1"
-            android:hint="Relay token"
-            android:inputType="textPassword"
-            android:singleLine="true" />
-    </LinearLayout>
+        android:text="Relay server URL"
+        android:textSize="12sp" />
+
+    <EditText
+        android:id="@+id/server_field"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="http://127.0.0.1:8787"
+        android:inputType="textUri"
+        android:singleLine="true" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Relay token (from Termux)"
+        android:textSize="12sp" />
+
+    <EditText
+        android:id="@+id/token_field"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Paste relay token"
+        android:inputType="textPassword"
+        android:singleLine="true" />
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -63,7 +69,9 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:text="Ready"
-        android:textSize="12sp" />
+        android:textSize="13sp"
+        android:minLines="2"
+        android:maxLines="4" />
 
     <WebView
         android:id="@+id/webview"

@@ -94,7 +94,11 @@ function requireAuth(req) {
   const auth = String(req.headers.authorization || '');
   const m = auth.match(/^Bearer\s+(.+)$/i);
   const headerToken = m ? m[1].trim() : String(req.headers['x-session-sync-token'] || '').trim();
-  return headerToken && crypto.timingSafeEqual(Buffer.from(headerToken), Buffer.from(TOKEN));
+  if (!headerToken) return false;
+  const a = Buffer.from(headerToken);
+  const b = Buffer.from(TOKEN);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 function loadSession() {
@@ -151,8 +155,33 @@ async function controlFetch(method, apiPath, body, timeoutMs = 60000) {
   }
 }
 
+async function probeRemoteControl() {
+  const session = loadSession();
+  if (!session || !session.controlUrl || !session.controlToken) return false;
+  try {
+    const res = await fetch(session.controlUrl + '/health', {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${session.controlToken}` },
+      signal: AbortSignal.timeout(3000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function remoteCurrentDomain() {
+  try {
+    const h = await controlFetch('GET', '/health', undefined, 3000);
+    if (h && h.url) return normDomain(new URL(h.url).hostname);
+  } catch {}
+  return '';
+}
+
 async function navigateRemote(domain) {
   if (!domain) return false;
+  const dd = normDomain(domain);
+  if (dd && dd === await remoteCurrentDomain()) return true;
   for (const scheme of ['https', 'http']) {
     try {
       const r = await controlFetch('POST', '/navigate', { url: `${scheme}://${domain}/` }, 25000);
@@ -217,7 +246,7 @@ async function handle(req, res) {
       host: HOST,
       port: PORT,
       remoteSession: !!session,
-      remoteControlReachable: false,
+      remoteControlReachable: await probeRemoteControl(),
       time: Date.now(),
     });
     return;
