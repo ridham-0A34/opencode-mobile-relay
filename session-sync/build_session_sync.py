@@ -705,8 +705,7 @@ public class MainActivity extends Activity {
                     if (phoneApply != null) {
                         JSONArray paCookies = phoneApply.optJSONArray("cookies");
                         JSONArray paDeleted = phoneApply.optJSONArray("deletedCookies");
-                        applyCookiesToPhone(paCookies, paDeleted);
-                        boolean applyOk = true;
+                        boolean applySucceeded = applyCookiesToPhone(paCookies, paDeleted);
                         JSONObject paStorage = phoneApply.optJSONObject("storage");
                         if (paStorage != null) {
                             JSONArray names = paStorage.names();
@@ -718,7 +717,7 @@ public class MainActivity extends Activity {
                                         if (spec != null) {
                                             pendingPhoneApplyStorage = spec;
                                             pendingPhoneApply = true;
-                                            applyLocalStorageToPhone(spec);
+                                            if (!applyLocalStorageToPhone(spec)) applySucceeded = false;
                                         }
                                     }
                                 }
@@ -743,8 +742,10 @@ public class MainActivity extends Activity {
                             }
                         }
                         if (newVersion >= 0 && applySucceeded) {
-                            appliedVersion = String(newVersion);
+                            appliedVersion = Integer.toString(newVersion);
                             savePrefs();
+                        } else if (newVersion >= 0) {
+                            status("Synced: phone apply incomplete — will retry");
                         }
                     }
 
@@ -769,8 +770,9 @@ public class MainActivity extends Activity {
         t.start();
     }
 
-    private void applyCookiesToPhone(final JSONArray cookies, final JSONArray deleted) {
+    private boolean applyCookiesToPhone(final JSONArray cookies, final JSONArray deleted) {
         final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<Boolean> okRef = new AtomicReference<>(Boolean.TRUE);
         runOnUi(new Runnable() {
             @Override
             public void run() {
@@ -803,7 +805,7 @@ public class MainActivity extends Activity {
                                 String sameSite = c.optString("sameSite");
                                 if (!sameSite.isEmpty() && !sameSite.equalsIgnoreCase("null")) sb.append("; SameSite=").append(sameSite);
                                 cm.setCookie(url, sb.toString());
-                            } catch (Exception ignored) {}
+                            } catch (Exception e) { okRef.set(Boolean.FALSE); }
                         }
                     }
                     if (deleted != null) {
@@ -824,33 +826,44 @@ public class MainActivity extends Activity {
                                 if (!domain.isEmpty()) {
                                     cm.setCookie(url, name + "=; Domain=" + domain + "; Path=" + path + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
                                 }
-                            } catch (Exception ignored) {}
+                            } catch (Exception e) { okRef.set(Boolean.FALSE); }
                         }
                     }
-                    cm.flush();
-                } catch (Exception ignored) {}
-                latch.countDown();
+                    try { cm.flush(); } catch (Exception e) { okRef.set(Boolean.FALSE); }
+                } catch (Exception e) { okRef.set(Boolean.FALSE); }
+                finally { latch.countDown(); }
             }
         });
-        try { latch.await(5, TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+        try {
+            if (!latch.await(5, TimeUnit.SECONDS)) okRef.set(Boolean.FALSE);
+        } catch (InterruptedException ignored) { okRef.set(Boolean.FALSE); }
+        return okRef.get() != null && okRef.get();
     }
 
-    private void applyLocalStorageToPhone(final JSONObject obj) {
+    private boolean applyLocalStorageToPhone(final JSONObject obj) {
+        if (obj == null) return true;
+        final CountDownLatch latch = new CountDownLatch(1);
+        final AtomicReference<Boolean> okRef = new AtomicReference<>(Boolean.TRUE);
         runOnUi(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (obj == null) return;
+                    if (webView == null) { okRef.set(Boolean.FALSE); latch.countDown(); return; }
                     JSONObject set = obj.optJSONObject("set");
                     JSONArray del = obj.optJSONArray("delete");
+                    final List<CountDownLatch> cbs = new ArrayList<CountDownLatch>();
                     if (set != null) {
                         JSONArray sn = set.names();
                         if (sn != null) {
                             for (int i = 0; i < sn.length(); i++) {
                                 String key = sn.getString(i);
                                 String val = set.optString(key);
+                                final CountDownLatch cl = new CountDownLatch(1);
+                                cbs.add(cl);
                                 String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
-                                webView.evaluateJavascript(js, null);
+                                webView.evaluateJavascript(js, new ValueCallback<String>() {
+                                    @Override public void onReceiveValue(String value) { cl.countDown(); }
+                                });
                             }
                         }
                     } else {
@@ -860,21 +873,43 @@ public class MainActivity extends Activity {
                                 String key = names.getString(i);
                                 if (key.equals("set") || key.equals("delete")) continue;
                                 String val = obj.optString(key);
+                                final CountDownLatch cl = new CountDownLatch(1);
+                                cbs.add(cl);
                                 String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
-                                webView.evaluateJavascript(js, null);
+                                webView.evaluateJavascript(js, new ValueCallback<String>() {
+                                    @Override public void onReceiveValue(String value) { cl.countDown(); }
+                                });
                             }
                         }
                     }
                     if (del != null) {
                         for (int i = 0; i < del.length(); i++) {
                             String key = del.getString(i);
+                            final CountDownLatch cl = new CountDownLatch(1);
+                            cbs.add(cl);
                             String js = "localStorage.removeItem(" + JSONObject.quote(key) + ");";
-                            webView.evaluateJavascript(js, null);
+                            webView.evaluateJavascript(js, new ValueCallback<String>() {
+                                @Override public void onReceiveValue(String value) { cl.countDown(); }
+                            });
                         }
                     }
-                } catch (Exception ignored) {}
+                    // wait for all callbacks with bounded timeout
+                    for (CountDownLatch cl : cbs) {
+                        try {
+                            if (!cl.await(3, TimeUnit.SECONDS)) okRef.set(Boolean.FALSE);
+                        } catch (InterruptedException ignored) { okRef.set(Boolean.FALSE); }
+                    }
+                } catch (Exception e) {
+                    okRef.set(Boolean.FALSE);
+                } finally {
+                    latch.countDown();
+                }
             }
         });
+        try {
+            if (!latch.await(8, TimeUnit.SECONDS)) okRef.set(Boolean.FALSE);
+        } catch (InterruptedException ignored) { okRef.set(Boolean.FALSE); }
+        return okRef.get() != null && okRef.get();
     }
 
     private void status(final String s) {
