@@ -178,12 +178,21 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends Activity {
     private static final String PREFS = "session_sync_prefs";
+    private static final String[] AUTH_DOMAINS = new String[]{"accounts.google.com","google.com","gmail.com"};
+    private static final long SUPPRESS_MS = 3000L;
+    private static final long RELOAD_DEBOUNCE_MS = 5000L;
+    private static final long PAGE_SYNC_DEBOUNCE_MS = 3000L;
 
     private WebView webView;
     private EditText urlField, serverField, tokenField;
@@ -193,10 +202,13 @@ public class MainActivity extends Activity {
 
     private volatile boolean syncing = false;
     private volatile boolean suppressAuto = false;
-    private volatile org.json.JSONObject pendingRemoteLocalStorage = null;
-    private volatile boolean pendingRemoteStorageApply = false;
+    private volatile long lastSyncAt = 0L;
+    private volatile long lastReloadAt = 0L;
     private Handler handler = new Handler(Looper.getMainLooper());
     private Runnable periodicRunnable = null;
+
+    private volatile JSONObject pendingPhoneApplyStorage = null;
+    private volatile boolean pendingPhoneApply = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -239,15 +251,18 @@ public class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (pendingRemoteStorageApply && pendingRemoteLocalStorage != null) {
-                    org.json.JSONObject obj = pendingRemoteLocalStorage;
-                    pendingRemoteLocalStorage = null;
-                    pendingRemoteStorageApply = false;
+                if (pendingPhoneApply && pendingPhoneApplyStorage != null) {
+                    JSONObject obj = pendingPhoneApplyStorage;
+                    pendingPhoneApplyStorage = null;
+                    pendingPhoneApply = false;
                     applyLocalStorageToPhone(obj);
                 }
                 status("Loaded: " + url);
                 if (autoSync.isChecked() && !syncing && !suppressAuto) {
-                    pushPhoneState(false);
+                    long now = System.currentTimeMillis();
+                    if (now - lastSyncAt >= PAGE_SYNC_DEBOUNCE_MS) {
+                        syncNow(false);
+                    }
                 }
             }
         });
@@ -259,7 +274,7 @@ public class MainActivity extends Activity {
         });
         syncButton.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { pushPhoneState(true); }
+            public void onClick(View v) { syncNow(true); }
         });
         autoSync.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             @Override
@@ -304,6 +319,17 @@ public class MainActivity extends Activity {
         try { return new URL(currentUrl()).getHost(); } catch (Exception e) { return ""; }
     }
 
+    private String targetDomain() {
+        String t = urlField.getText().toString().trim();
+        if (!TextUtils.isEmpty(t)) {
+            try {
+                if (!t.startsWith("http://") && !t.startsWith("https://")) t = "https://" + t;
+                return new URL(t).getHost();
+            } catch (Exception e) {}
+        }
+        return currentDomain();
+    }
+
     private String serverUrl() {
         String s = serverField.getText().toString().trim();
         if (s.endsWith("/")) s = s.substring(0, s.length() - 1);
@@ -332,18 +358,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        TextWatcher prefsWatcher = new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override
-            public void afterTextChanged(Editable s) { savePrefs(); }
-        };
-        urlField.addTextChangedListener(prefsWatcher);
-        serverField.addTextChangedListener(prefsWatcher);
-        tokenField.addTextChangedListener(prefsWatcher);
-
         if (autoSync.isChecked()) startPeriodic();
     }
 
@@ -353,12 +367,12 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 if (autoSync.isChecked() && !syncing) {
-                    pushPhoneState(false);
+                    syncNow(false);
                 }
-                handler.postDelayed(this, 30000);
+                handler.postDelayed(this, 10000);
             }
         };
-        handler.postDelayed(periodicRunnable, 30000);
+        handler.postDelayed(periodicRunnable, 10000);
     }
 
     private void stopPeriodic() {
@@ -366,108 +380,65 @@ public class MainActivity extends Activity {
         periodicRunnable = null;
     }
 
-    private void pushPhoneState(final boolean applyRemote) {
-        if (syncing) return;
-        syncing = true;
-        status("Syncing...");
-        Thread t = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try {
-                    String url = currentUrl();
-                    String domain = currentDomain();
-                    JSONArray cookies = readCookiesArray(url);
-                    String lsJson = readLocalStorageSync();
-                    JSONObject ls = new JSONObject(lsJson);
-
-                    JSONObject body = new JSONObject();
-                    body.put("domain", domain);
-                    body.put("cookies", cookies);
-                    body.put("localStorage", ls);
-
-                    String resp = httpPost(serverUrl() + "/phone/push", token(), body);
-                    JSONObject r = new JSONObject(resp);
-
-                    if (applyRemote) {
-                        JSONObject ab = new JSONObject();
-                        ab.put("domain", domain);
-                        httpPost(serverUrl() + "/remote/apply", token(), ab);
-                    }
-
-                    String remoteResp = httpGet(serverUrl() + "/remote/cookies?domain=" + URLEncoder.encode(domain, "UTF-8"), token());
-                    JSONObject remote = new JSONObject(remoteResp);
-                    JSONArray remoteCookies = remote.optJSONArray("cookies");
-                    if (remoteCookies != null) applyCookiesToPhone(url, remoteCookies);
-
-                    String storageResp = httpGet(serverUrl() + "/remote/storage?domain=" + URLEncoder.encode(domain, "UTF-8"), token());
-                    JSONObject storageObj = new JSONObject(storageResp);
-                    JSONObject remoteStorage = storageObj.optJSONObject("localStorage");
-                    if (remoteStorage == null) remoteStorage = new JSONObject();
-
-                    final int pushedCookies = r.optInt("cookieCount");
-                    final int pushedStorage = r.optInt("storageKeys");
-                    final int remoteCookieCount = (remoteCookies == null ? 0 : remoteCookies.length());
-                    final int remoteStorageCount = storageObj.optInt("keys", remoteStorage.length());
-
-                    final String msg = "Synced: pushed " + pushedCookies + " cookies/" + pushedStorage + " storage; remote " + remoteCookieCount + " cookies/" + remoteStorageCount + " storage";
-                    status(msg);
-
-                    if (applyRemote) {
-                        if (remoteStorage.length() > 0) {
-                            pendingRemoteLocalStorage = remoteStorage;
-                            pendingRemoteStorageApply = true;
-                        }
-                        suppressAuto = true;
-                        runOnUi(new Runnable() {
-                            @Override
-                            public void run() { webView.reload(); }
-                        });
-                        handler.postDelayed(new Runnable() {
-                            @Override
-                            public void run() { suppressAuto = false; }
-                        }, 3000);
-                    } else if (remoteStorage.length() > 0) {
-                        applyLocalStorageToPhone(remoteStorage);
-                    }
-                } catch (Exception e) {
-                    status("Sync failed: " + e.getMessage());
-                } finally {
-                    syncing = false;
-                }
-            }
-        });
-        t.start();
+    private boolean isAuthDomain(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase();
+        for (String d : AUTH_DOMAINS) {
+            if (h.equals(d) || h.endsWith("." + d)) return true;
+        }
+        return false;
     }
 
-    private JSONArray readCookiesArray(String url) {
+    private String schemeFor(boolean secure) { return secure ? "https://" : "http://"; }
+
+    private JSONArray collectPhoneCookies() {
         JSONArray arr = new JSONArray();
+        Set<String> seen = new HashSet<String>();
         CookieManager cm = CookieManager.getInstance();
         cm.flush();
-        String cookieStr = cm.getCookie(url);
-        if (cookieStr == null) return arr;
-        String domain = currentDomain();
-        for (String part : cookieStr.split(";")) {
-            part = part.trim();
-            if (part.isEmpty()) continue;
-            int eq = part.indexOf('=');
-            String name, value;
-            if (eq < 0) { name = part; value = ""; }
-            else { name = part.substring(0, eq).trim(); value = part.substring(eq + 1); }
-            if (name.isEmpty()) continue;
-            try {
-                JSONObject o = new JSONObject();
-                o.put("name", name);
-                o.put("value", value);
-                o.put("domain", domain);
-                o.put("path", "/");
-                arr.put(o);
-            } catch (Exception ignored) {}
+        List<String> domains = new ArrayList<String>();
+        String td = targetDomain();
+        if (!TextUtils.isEmpty(td)) domains.add(td);
+        for (String d : AUTH_DOMAINS) if (!domains.contains(d)) domains.add(d);
+        for (String d : domains) {
+            for (String scheme : new String[]{"https","http"}) {
+                try {
+                    String cookieStr = cm.getCookie(scheme + "://" + d + "/");
+                    if (cookieStr == null) continue;
+                    for (String part : cookieStr.split(";")) {
+                        part = part.trim();
+                        if (part.isEmpty()) continue;
+                        int eq = part.indexOf('=');
+                        String name, value;
+                        if (eq < 0) { name = part; value = ""; }
+                        else { name = part.substring(0, eq).trim(); value = part.substring(eq + 1); }
+                        if (name.isEmpty()) continue;
+                        String key = name + "|" + d + "|/";
+                        if (seen.contains(key)) continue;
+                        seen.add(key);
+                        try {
+                            JSONObject o = new JSONObject();
+                            o.put("name", name);
+                            o.put("value", value);
+                            o.put("domain", d);
+                            o.put("path", "/");
+                            o.put("secure", scheme.equals("https"));
+                            o.put("httpOnly", false);
+                            o.put("sameSite", "");
+                            arr.put(o);
+                        } catch (Exception ignored) {}
+                    }
+                } catch (Exception ignored) {}
+            }
         }
         return arr;
     }
 
     private String readLocalStorageSync() {
-        if (currentUrl().isEmpty()) return "{}";
+        String cd = currentDomain();
+        String td = targetDomain();
+        if (TextUtils.isEmpty(cd) || !cd.equalsIgnoreCase(td)) return "{}";
+        if (isAuthDomain(cd)) return "{}";
         final AtomicReference<String> ref = new AtomicReference<>("{}");
         final CountDownLatch latch = new CountDownLatch(1);
         runOnUi(new Runnable() {
@@ -522,7 +493,127 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void applyCookiesToPhone(final String url, final JSONArray cookies) {
+    private void syncNow(final boolean applyRemote) {
+        if (syncing) return;
+        syncing = true;
+        lastSyncAt = System.currentTimeMillis();
+        status("Syncing...");
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String td = targetDomain();
+                    JSONArray cookies = collectPhoneCookies();
+                    String lsJson = readLocalStorageSync();
+                    JSONObject lsParsed = new JSONObject(lsJson);
+
+                    JSONObject localStorage = new JSONObject();
+                    String curUrl = currentUrl();
+                    String cd = currentDomain();
+                    if (!TextUtils.isEmpty(cd) && cd.equalsIgnoreCase(td) && !isAuthDomain(cd)) {
+                        try { localStorage.put(curUrl, lsParsed); } catch (Exception ignored) {}
+                    }
+
+                    JSONObject phone = new JSONObject();
+                    phone.put("cookies", cookies);
+                    phone.put("localStorage", localStorage);
+
+                    JSONObject body = new JSONObject();
+                    body.put("domain", td);
+                    JSONArray authArr = new JSONArray();
+                    for (String d : AUTH_DOMAINS) authArr.put(d);
+                    body.put("authDomains", authArr);
+                    if (!TextUtils.isEmpty(cd) && cd.equalsIgnoreCase(td) && !isAuthDomain(cd)) {
+                        body.put("origin", curUrl);
+                    } else {
+                        body.put("origin", JSONObject.NULL);
+                    }
+                    body.put("phone", phone);
+                    body.put("applyRemote", applyRemote);
+
+                    String resp = httpPost(serverUrl() + "/v2/sync", token(), body);
+                    JSONObject r = new JSONObject(resp);
+
+                    JSONObject merged = r.optJSONObject("merged");
+                    JSONObject phoneApply = r.optJSONObject("phoneApply");
+                    JSONObject remoteApply = r.optJSONObject("remoteApply");
+                    int conflicts = r.optInt("conflicts", 0);
+                    int mergedCookies = r.optJSONObject("counts") != null ? r.optJSONObject("counts").optInt("mergedCookies") : 0;
+                    int mergedStorage = r.optJSONObject("counts") != null ? r.optJSONObject("counts").optInt("mergedStorageKeys") : 0;
+                    int appliedCookies = remoteApply != null ? remoteApply.optInt("appliedCookies", 0) : 0;
+                    int deletedCookies = remoteApply != null ? remoteApply.optInt("deletedCookies", 0) : 0;
+                    int storageSet = remoteApply != null ? remoteApply.optInt("storageSet", 0) : 0;
+                    int storageDeleted = remoteApply != null ? remoteApply.optInt("storageDeleted", 0) : 0;
+
+                    // Apply phoneApply cookies
+                    if (phoneApply != null) {
+                        JSONArray paCookies = phoneApply.optJSONArray("cookies");
+                        if (paCookies != null) {
+                            applyCookiesToPhone(paCookies);
+                        }
+                        JSONObject paStorage = phoneApply.optJSONObject("storage");
+                        if (paStorage != null) {
+                            // store pending for current origin apply
+                            boolean hasOrigin = false;
+                            String origin = null;
+                            try {
+                                if (body.optString("origin") != null && !body.optString("origin").equals("null")) origin = body.optString("origin");
+                            } catch (Exception ignored) {}
+                            // Apply if current origin matches one of paStorage origins
+                            JSONArray names = paStorage.names();
+                            if (names != null) {
+                                for (int i = 0; i < names.length(); i++) {
+                                    String o = names.getString(i);
+                                    if (o.equals(currentUrl())) {
+                                        JSONObject spec = paStorage.optJSONObject(o);
+                                        pendingPhoneApplyStorage = spec;
+                                        pendingPhoneApply = true;
+                                        hasOrigin = true;
+                                    }
+                                }
+                            }
+                            if (!hasOrigin) {
+                                // apply directly for matching origin? skip
+                            }
+                        }
+                        boolean hasChanges = phoneApply.optBoolean("hasChanges", false);
+                        if (hasChanges) {
+                            // reload only if origin matches current page and remote storage changed for current origin
+                            String origin = null;
+                            try {
+                                if (body.optString("origin") != null && !body.optString("origin").equals("null")) origin = body.optString("origin");
+                            } catch (Exception ignored) {}
+                            if (origin != null && origin.equals(currentUrl())) {
+                                long now = System.currentTimeMillis();
+                                if (now - lastReloadAt > RELOAD_DEBOUNCE_MS) {
+                                    lastReloadAt = now;
+                                    suppressAuto = true;
+                                    runOnUi(new Runnable() {
+                                        @Override
+                                        public void run() { webView.reload(); }
+                                    });
+                                    handler.postDelayed(new Runnable() {
+                                        @Override
+                                        public void run() { suppressAuto = false; }
+                                    }, SUPPRESS_MS);
+                                }
+                            }
+                        }
+                    }
+
+                    final String msg = "Synced: merged " + mergedCookies + " cookies/" + mergedStorage + " storage; remote applied " + appliedCookies + "/" + deletedCookies + " cookies, " + storageSet + "/" + storageDeleted + " storage; conflicts " + conflicts;
+                    status(msg);
+                } catch (Exception e) {
+                    status("Sync failed: HTTP " + (e.getMessage() == null ? "" : e.getMessage()));
+                } finally {
+                    syncing = false;
+                }
+            }
+        });
+        t.start();
+    }
+
+    private void applyCookiesToPhone(final JSONArray cookies) {
         final CountDownLatch latch = new CountDownLatch(1);
         runOnUi(new Runnable() {
             @Override
@@ -535,14 +626,16 @@ public class MainActivity extends Activity {
                             String name = c.optString("name");
                             String value = c.optString("value");
                             if (name.isEmpty()) continue;
+                            String domain = c.optString("domain");
+                            boolean secure = c.optBoolean("secure");
+                            String url = (secure ? "https://" : "http://") + (domain.isEmpty() ? currentDomain() : domain) + "/";
                             StringBuilder sb = new StringBuilder();
                             sb.append(name).append("=").append(value);
-                            String domain = c.optString("domain");
                             if (!domain.isEmpty()) sb.append("; Domain=").append(domain);
                             String path = c.optString("path", "/");
                             if (path.isEmpty()) path = "/";
                             sb.append("; Path=").append(path);
-                            if (c.optBoolean("secure")) sb.append("; Secure");
+                            if (secure) sb.append("; Secure");
                             if (c.optBoolean("httpOnly")) sb.append("; HttpOnly");
                             double expires = c.optDouble("expires", -1);
                             if (expires > 0) {
@@ -551,7 +644,7 @@ public class MainActivity extends Activity {
                                 if (maxAge > 0) sb.append("; Max-Age=").append(maxAge);
                             }
                             String sameSite = c.optString("sameSite");
-                            if (!sameSite.isEmpty()) sb.append("; SameSite=").append(sameSite);
+                            if (!sameSite.isEmpty() && !sameSite.equalsIgnoreCase("null")) sb.append("; SameSite=").append(sameSite);
                             cm.setCookie(url, sb.toString());
                         } catch (Exception ignored) {}
                     }
@@ -570,11 +663,34 @@ public class MainActivity extends Activity {
                 try {
                     JSONArray names = obj.names();
                     if (names == null) return;
-                    for (int i = 0; i < names.length(); i++) {
-                        String key = names.getString(i);
-                        String val = obj.optString(key);
-                        String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
-                        webView.evaluateJavascript(js, null);
+                    JSONObject set = obj.optJSONObject("set");
+                    JSONArray del = obj.optJSONArray("delete");
+                    if (set != null) {
+                        JSONArray sn = set.names();
+                        if (sn != null) {
+                            for (int i = 0; i < sn.length(); i++) {
+                                String key = sn.getString(i);
+                                String val = set.optString(key);
+                                String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
+                                webView.evaluateJavascript(js, null);
+                            }
+                        }
+                    } else {
+                        // obj is direct key->value map
+                        for (int i = 0; i < names.length(); i++) {
+                            String key = names.getString(i);
+                            if (key.equals("set") || key.equals("delete")) continue;
+                            String val = obj.optString(key);
+                            String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
+                            webView.evaluateJavascript(js, null);
+                        }
+                    }
+                    if (del != null) {
+                        for (int i = 0; i < del.length(); i++) {
+                            String key = del.getString(i);
+                            String js = "localStorage.removeItem(" + JSONObject.quote(key) + ");";
+                            webView.evaluateJavascript(js, null);
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -642,6 +758,7 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 }
+
 '''
 
 write(os.path.join(WORK, "AndroidManifest.xml"), manifest)

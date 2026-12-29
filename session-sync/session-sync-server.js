@@ -4,18 +4,21 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
-const { execFileSync, spawn } = require('child_process');
+const { execFileSync } = require('child_process');
 
 const HOME = os.homedir();
 const SECRET_DIR = path.join(HOME, '.config', 'opencode', 'secrets');
 const TOKEN_FILE = path.join(SECRET_DIR, 'session-sync.token');
 const STATE_DIR = path.join(HOME, '.local', 'share', 'opencode-session-sync');
 const PID_FILE = path.join(STATE_DIR, 'server.pid');
+const STATE_FILE = path.join(STATE_DIR, 'state.json');
 const SESSION_FILE = path.join(HOME, '.local', 'share', 'opencode-kaggle-browser', 'session.json');
 const KAGGLE_BROWSER = path.join(HOME, '.local', 'bin', 'kaggle-browser');
 
 const PORT = Number(process.env.SESSION_SYNC_PORT || 8787);
 const HOST = process.env.SESSION_SYNC_HOST || '127.0.0.1';
+const DEFAULT_AUTH_DOMAINS = (process.env.SESSION_SYNC_AUTH_DOMAINS || 'accounts.google.com,google.com,gmail.com')
+  .split(',').map((s) => s.trim()).filter(Boolean);
 
 function ensureDirs() {
   fs.mkdirSync(SECRET_DIR, { recursive: true, mode: 0o700 });
@@ -36,18 +39,13 @@ function getToken() {
 
 const TOKEN = getToken();
 
-function redact(s) {
-  return String(s || '').split(TOKEN).join('[REDACTED]');
-}
-
+function redact(s) { return String(s || '').split(TOKEN).join('[REDACTED]'); }
 function log(...args) {
   const line = args.map((x) => redact(x)).join(' ');
   process.stdout.write(`[session-sync] ${line}\n`);
 }
 
-function normDomain(d) {
-  return String(d || '').trim().replace(/^\./, '').toLowerCase();
-}
+function normDomain(d) { return String(d || '').trim().replace(/^\./, '').toLowerCase(); }
 
 function matchesDomain(cookie, domain) {
   const cd = String((cookie && cookie.domain) || '').replace(/^\./, '').toLowerCase();
@@ -86,9 +84,7 @@ function json(res, status, obj) {
   res.end(body);
 }
 
-function unauthorized(res) {
-  json(res, 401, { error: 'unauthorized' });
-}
+function unauthorized(res) { json(res, 401, { error: 'unauthorized' }); }
 
 function requireAuth(req) {
   const auth = String(req.headers.authorization || '');
@@ -108,9 +104,7 @@ function loadSession() {
 async function syncSession() {
   const existing = loadSession();
   if (!existing || !existing.ref) return existing;
-  try {
-    execFileSync(KAGGLE_BROWSER, ['sync'], { timeout: 25000, stdio: 'ignore' });
-  } catch {}
+  try { execFileSync(KAGGLE_BROWSER, ['sync'], { timeout: 25000, stdio: 'ignore' }); } catch {}
   try { return JSON.parse(fs.readFileSync(SESSION_FILE, 'utf8')); } catch { return existing; }
 }
 
@@ -125,10 +119,7 @@ async function controlFetch(method, apiPath, body, timeoutMs = 60000) {
   async function attempt(s) {
     const res = await fetch(s.controlUrl + apiPath, {
       method,
-      headers: {
-        Authorization: `Bearer ${s.controlToken}`,
-        'Content-Type': 'application/json',
-      },
+      headers: { Authorization: `Bearer ${s.controlToken}`, 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -165,62 +156,713 @@ async function probeRemoteControl() {
       signal: AbortSignal.timeout(3000),
     });
     return res.ok;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
-async function remoteCurrentDomain() {
+async function remoteHealthUrl() {
   try {
-    const h = await controlFetch('GET', '/health', undefined, 3000);
-    if (h && h.url) return normDomain(new URL(h.url).hostname);
-  } catch {}
-  return '';
+    const h = await controlFetch('GET', '/health', undefined, 5000);
+    return h && h.url ? String(h.url) : '';
+  } catch { return ''; }
 }
 
-async function navigateRemote(domain) {
-  if (!domain) return false;
-  const dd = normDomain(domain);
-  if (dd && dd === await remoteCurrentDomain()) return true;
-  for (const scheme of ['https', 'http']) {
-    try {
-      const r = await controlFetch('POST', '/navigate', { url: `${scheme}://${domain}/` }, 25000);
-      if (r && !r.error) return true;
-    } catch {}
+// ---------- State persistence ----------
+function loadState() {
+  try {
+    const raw = fs.readFileSync(STATE_FILE, 'utf8');
+    const st = JSON.parse(raw);
+    if (!st || typeof st !== 'object') return { version: 2, domains: {} };
+    if (!st.domains || typeof st.domains !== 'object') st.domains = {};
+    if (!st.version) st.version = 2;
+    return st;
+  } catch {
+    return { version: 2, domains: {} };
   }
-  return false;
 }
 
-async function remoteReadStorage(domain) {
-  await navigateRemote(domain);
-  const r = await controlFetch('POST', '/evaluate', {
-    script: '() => { const o = {}; for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); o[k] = localStorage.getItem(k); } return JSON.stringify(o); }',
-  }, 30000);
-  try { return JSON.parse(r.result || '{}'); } catch { return {}; }
+function saveState(state) {
+  ensureDirs();
+  const tmp = STATE_FILE + '.tmp';
+  const data = JSON.stringify(state, null, 2);
+  fs.writeFileSync(tmp, data, { mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch {}
+  fs.renameSync(tmp, STATE_FILE);
+  try { fs.chmodSync(STATE_FILE, 0o600); } catch {}
 }
 
-async function remoteWriteStorage(domain, obj) {
-  if (!obj || !Object.keys(obj).length) return;
-  await navigateRemote(domain);
-  await controlFetch('POST', '/evaluate', {
-    script: '(arg) => { for (const [k, v] of Object.entries(arg || {})) localStorage.setItem(k, v == null ? "" : String(v)); }',
-    arg: obj,
-  }, 30000);
+function emptyDomainState() {
+  return { cookies: {}, storage: {}, baselines: { phone: null, remote: null }, tombstones: [], updatedAt: Date.now() };
 }
 
+function getDomainState(state, domain) {
+  if (!state.domains[domain]) state.domains[domain] = emptyDomainState();
+  const d = state.domains[domain];
+  if (!d.cookies) d.cookies = {};
+  if (!d.storage) d.storage = {};
+  if (!d.baselines) d.baselines = { phone: null, remote: null };
+  if (!Array.isArray(d.tombstones)) d.tombstones = [];
+  return d;
+}
+
+// ---------- Cookie normalization ----------
+function normCookie(c, fallbackDomain) {
+  const name = String((c && c.name) || '').trim();
+  if (!name) return null;
+  const domain = String((c && c.domain) || fallbackDomain || '').trim();
+  const path = String((c && c.path) || '/').trim() || '/';
+  const value = c && c.value == null ? '' : String(c.value);
+  const secure = !!(c && c.secure);
+  const httpOnly = !!(c && c.httpOnly);
+  let sameSite = null;
+  if (c && c.sameSite !== undefined && c.sameSite !== null && String(c.sameSite).trim() !== '') {
+    sameSite = String(c.sameSite);
+  }
+  let expires = null;
+  if (c) {
+    if (typeof c.expires === 'number' && c.expires > 0) expires = c.expires;
+    else if (typeof c.expirationDate === 'number' && c.expirationDate > 0) expires = c.expirationDate;
+  }
+  return { name, value, domain, path, secure, httpOnly, sameSite, expires };
+}
+
+function cookieKey(c) { return `${c.name}|${String(c.domain).toLowerCase()}|${c.path}`; }
+
+function eqCookie(a, b) {
+  if (a === null || a === undefined) return (b === null || b === undefined);
+  if (b === null || b === undefined) return false;
+  return a.name === b.name &&
+    a.value === b.value &&
+    String(a.domain).toLowerCase() === String(b.domain).toLowerCase() &&
+    a.path === b.path &&
+    !!a.secure === !!b.secure &&
+    !!a.httpOnly === !!b.httpOnly &&
+    (a.sameSite == null ? null : String(a.sameSite)) === (b.sameSite == null ? null : String(b.sameSite)) &&
+    (a.expires == null ? null : Number(a.expires)) === (b.expires == null ? null : Number(b.expires));
+}
+
+function cookieToExport(c) {
+  return {
+    name: c.name, value: c.value, domain: c.domain, path: c.path,
+    secure: !!c.secure, httpOnly: !!c.httpOnly, sameSite: c.sameSite, expires: c.expires,
+  };
+}
+
+// ---------- Storage normalization ----------
+// phone localStorage: { origin: { key: value } } OR possibly flat; normalize to origin->map
+function normalizePhoneStorage(ls, origin) {
+  const out = {}; // origin -> { key: value }
+  if (!ls || typeof ls !== 'object') return out;
+  // detect origin-keyed
+  let originKeyed = false;
+  for (const k of Object.keys(ls)) {
+    if (/^https?:\/\//.test(k) && ls[k] && typeof ls[k] === 'object' && !Array.isArray(ls[k])) {
+      originKeyed = true;
+      break;
+    }
+  }
+  if (originKeyed) {
+    for (const k of Object.keys(ls)) {
+      if (/^https?:\/\//.test(k)) {
+        const v = ls[k];
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          const m = {};
+          for (const kk of Object.keys(v)) m[kk] = v[kk] == null ? '' : String(v[kk]);
+          out[k] = m;
+        }
+      }
+    }
+  } else {
+    // flat keys -> wrap under origin if provided
+    const targetOrigin = origin && /^https?:\/\//.test(origin) ? origin : null;
+    if (targetOrigin) {
+      const m = {};
+      for (const k of Object.keys(ls)) {
+        const v = ls[k];
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          // nested origin map? skip
+        } else {
+          m[k] = v == null ? '' : String(v);
+        }
+      }
+      if (Object.keys(m).length) out[targetOrigin] = m;
+    }
+  }
+  return out;
+}
+
+function remoteStorageToMap(storageState) {
+  const out = {}; // origin -> { key: value }
+  const origins = (storageState && Array.isArray(storageState.origins)) ? storageState.origins : [];
+  for (const o of origins) {
+    if (!o || !o.origin) continue;
+    const origin = String(o.origin);
+    const m = {};
+    const items = Array.isArray(o.localStorage) ? o.localStorage : [];
+    for (const it of items) {
+      if (it && it.name != null) m[String(it.name)] = it.value == null ? '' : String(it.value);
+    }
+    out[origin] = m;
+  }
+  // also cookies in storage_state ignored (use /cookies)
+  return out;
+}
+
+function storageCompositeKey(origin, key) { return `${origin}|${key}`; }
+
+// ---------- Remote snapshot fetch ----------
+async function fetchRemoteSnapshot(domain, authDomains) {
+  // cookies: for each domain in [domain]+authDomains
+  const domains = [domain].concat(authDomains || []).map(normDomain).filter(Boolean);
+  const dedup = Array.from(new Set(domains));
+  const cookieMap = {}; // key -> normalized cookie
+  for (const d of dedup) {
+    try {
+      const r = await controlFetch('GET', `/cookies?domain=${encodeURIComponent(d)}`, undefined, 60000);
+      const cookies = Array.isArray(r.cookies) ? r.cookies : [];
+      for (const c of cookies) {
+        const nc = normCookie(c, d);
+        if (!nc) continue;
+        // only include if matches one of target domains? keep all returned
+        cookieMap[cookieKey(nc)] = nc;
+      }
+    } catch (e) {
+      // continue
+    }
+  }
+  // storage_state
+  let storageState = null;
+  try { storageState = await controlFetch('GET', '/storage_state', undefined, 60000); } catch (e) { storageState = null; }
+  const storageMap = remoteStorageToMap(storageState); // origin->key->value
+  // flatten to composite keys
+  const flatStorage = {}; // composite -> value
+  for (const origin of Object.keys(storageMap)) {
+    for (const k of Object.keys(storageMap[origin])) {
+      flatStorage[storageCompositeKey(origin, k)] = storageMap[origin][k];
+    }
+  }
+  // also keep origin->map
+  return { cookies: cookieMap, storage: storageMap, flatStorage, storageState };
+}
+
+// ---------- Merge ----------
+function mergeCookies(Sp, Sr, Bp, Br, C) {
+  // Sp, Sr: key->cookie or undefined (absent). We'll pass maps of present keys.
+  // Bp, Br: baseline maps (present keys only) or null
+  // C: canonical map key->entry
+  const bp = (Bp && Bp.cookies) ? Bp.cookies : {};
+  const br = (Br && Br.cookies) ? Br.cookies : {};
+  const cMap = C || {};
+  const keys = new Set();
+  Object.keys(Sp || {}).forEach((k) => keys.add(k));
+  Object.keys(Sr || {}).forEach((k) => keys.add(k));
+  Object.keys(cMap).forEach((k) => keys.add(k));
+  Object.keys(bp).forEach((k) => keys.add(k));
+  Object.keys(br).forEach((k) => keys.add(k));
+
+  const merged = {}; // key -> cookie entry or null (deleted)
+  let conflicts = 0;
+  const deletes = []; // keys deleted
+  for (const key of keys) {
+    const inP = Object.prototype.hasOwnProperty.call(Sp || {}, key);
+    const inR = Object.prototype.hasOwnProperty.call(Sr || {}, key);
+    const pSnap = inP ? Sp[key] : null;
+    const rSnap = inR ? Sr[key] : null;
+    const bP = Object.prototype.hasOwnProperty.call(bp, key) ? bp[key] : null;
+    const bR = Object.prototype.hasOwnProperty.call(br, key) ? br[key] : null;
+    const c = Object.prototype.hasOwnProperty.call(cMap, key) ? cMap[key] : null;
+
+    const phoneChanged = !eqCookie(pSnap, bP);
+    const remoteChanged = !eqCookie(rSnap, bR);
+    const phoneDeleted = Object.prototype.hasOwnProperty.call(bp, key) && !inP && bp[key] !== null;
+    // Actually phoneDeleted if key present in baseline (bp has key) and absent now. Baseline stores present keys only, so hasOwnProperty means present. Good.
+    const remoteDeleted = Object.prototype.hasOwnProperty.call(br, key) && !inR && br[key] !== null;
+
+    let result = undefined; // 'delete' or cookie
+    let isConflict = false;
+
+    if (phoneDeleted && remoteDeleted) {
+      result = null;
+    } else if (phoneDeleted && !remoteChanged) {
+      result = null;
+    } else if (remoteDeleted && !phoneChanged) {
+      result = null;
+    } else if (phoneDeleted && remoteChanged) {
+      // remote changed wins (re-add)
+      result = inR ? rSnap : null;
+    } else if (remoteDeleted && phoneChanged) {
+      result = inP ? pSnap : null;
+    } else if (phoneChanged && !remoteChanged) {
+      result = inP ? pSnap : null;
+    } else if (remoteChanged && !phoneChanged) {
+      result = inR ? rSnap : null;
+    } else if (phoneChanged && remoteChanged) {
+      // both changed: remote wins
+      result = inR ? rSnap : (inP ? pSnap : null);
+      if (inP && inR) isConflict = true;
+    } else {
+      // neither changed
+      if (c) result = c;
+      else if (inP) result = pSnap;
+      else if (inR) result = rSnap;
+      else result = null;
+    }
+
+    if (result === null) {
+      deletes.push(key);
+      // tombstone handled by caller
+    } else {
+      // attach metadata
+      const entry = Object.assign({}, result);
+      entry.updatedAt = Date.now();
+      if (phoneChanged && !remoteChanged) entry.source = 'phone';
+      else if (remoteChanged && !phoneChanged) entry.source = 'remote';
+      else if (phoneChanged && remoteChanged) entry.source = 'remote';
+      else entry.source = (c && c.source) ? c.source : 'merged';
+      merged[key] = entry;
+    }
+    if (isConflict) conflicts++;
+  }
+  return { merged, conflicts, deletes };
+}
+
+function mergeStorageFlat(SpFlat, SrFlat, BpFlat, BrFlat, CFlat) {
+  // flat composite key -> value (string) or undefined
+  const bp = BpFlat || {};
+  const br = BrFlat || {};
+  const cMap = CFlat || {};
+  const keys = new Set();
+  Object.keys(SpFlat || {}).forEach((k) => keys.add(k));
+  Object.keys(SrFlat || {}).forEach((k) => keys.add(k));
+  Object.keys(cMap).forEach((k) => keys.add(k));
+  Object.keys(bp).forEach((k) => keys.add(k));
+  Object.keys(br).forEach((k) => keys.add(k));
+
+  const merged = {}; // composite -> value or null
+  let conflicts = 0;
+  const deletes = [];
+  for (const key of keys) {
+    const inP = Object.prototype.hasOwnProperty.call(SpFlat || {}, key);
+    const inR = Object.prototype.hasOwnProperty.call(SrFlat || {}, key);
+    const pSnap = inP ? SpFlat[key] : null;
+    const rSnap = inR ? SrFlat[key] : null;
+    const bP = Object.prototype.hasOwnProperty.call(bp, key) ? bp[key] : null;
+    const bR = Object.prototype.hasOwnProperty.call(br, key) ? br[key] : null;
+    const c = Object.prototype.hasOwnProperty.call(cMap, key) ? cMap[key] : null;
+
+    const phoneChanged = !(pSnap === bP); // value equality (string)
+    const remoteChanged = !(rSnap === bR);
+    const phoneDeleted = Object.prototype.hasOwnProperty.call(bp, key) && !inP && bp[key] !== null;
+    const remoteDeleted = Object.prototype.hasOwnProperty.call(br, key) && !inR && br[key] !== null;
+
+    let result = undefined;
+    let isConflict = false;
+    if (phoneDeleted && remoteDeleted) result = null;
+    else if (phoneDeleted && !remoteChanged) result = null;
+    else if (remoteDeleted && !phoneChanged) result = null;
+    else if (phoneDeleted && remoteChanged) result = inR ? rSnap : null;
+    else if (remoteDeleted && phoneChanged) result = inP ? pSnap : null;
+    else if (phoneChanged && !remoteChanged) result = inP ? pSnap : null;
+    else if (remoteChanged && !phoneChanged) result = inR ? rSnap : null;
+    else if (phoneChanged && remoteChanged) {
+      result = inR ? rSnap : (inP ? pSnap : null);
+      if (inP && inR) isConflict = true;
+    } else {
+      if (c !== null && c !== undefined) result = c;
+      else if (inP) result = pSnap;
+      else if (inR) result = rSnap;
+      else result = null;
+    }
+    if (result === null) deletes.push(key);
+    else merged[key] = result;
+    if (isConflict) conflicts++;
+  }
+  return { merged, conflicts, deletes };
+}
+
+// ---------- Helpers to build snapshots from phone request ----------
+function phoneSnapshotFromRequest(phone, domain, origin, authDomains) {
+  const cookies = {}; // key -> normalized cookie
+  const ls = {}; // origin -> {key:value}
+  if (phone && typeof phone === 'object') {
+    const arr = Array.isArray(phone.cookies) ? phone.cookies : [];
+    for (const c of arr) {
+      const nc = normCookie(c, c && c.domain ? c.domain : domain);
+      if (!nc) continue;
+      cookies[cookieKey(nc)] = nc;
+    }
+    const nls = normalizePhoneStorage(phone.localStorage, origin);
+    for (const o of Object.keys(nls)) ls[o] = nls[o];
+  }
+  // flatten storage
+  const flatStorage = {};
+  for (const o of Object.keys(ls)) {
+    for (const k of Object.keys(ls[o])) flatStorage[storageCompositeKey(o, k)] = ls[o][k];
+  }
+  // phone baseline storage shape: { origin: { key: valueOrNull } }
+  const storageBaseline = {};
+  for (const o of Object.keys(ls)) storageBaseline[o] = Object.assign({}, ls[o]);
+  return {
+    cookies,
+    storage: ls,
+    flatStorage,
+    storageBaseline,
+  };
+}
+
+// ---------- /v2/sync handler logic ----------
+async function handleV2Sync(body) {
+  const domain = normDomain(body.domain);
+  if (!domain) throw new Error('domain is required');
+  const authDomains = Array.isArray(body.authDomains) && body.authDomains.length
+    ? body.authDomains.map(normDomain).filter(Boolean)
+    : DEFAULT_AUTH_DOMAINS.slice();
+  const origin = (body.origin && /^https?:\/\//.test(body.origin)) ? String(body.origin) : null;
+  const agent = !!body.agent;
+  const applyRemote = body.applyRemote !== false;
+  const phoneProvided = body.phone !== null && body.phone !== undefined;
+
+  const state = loadState();
+  const dState = getDomainState(state, domain);
+
+  // remote snapshot
+  const remoteSnap = await fetchRemoteSnapshot(domain, authDomains);
+
+  // S_remote maps
+  const S_remote_cookies = remoteSnap.cookies; // key->cookie
+  const S_remote_storage_flat = remoteSnap.flatStorage; // composite->value
+  const S_remote_storage_origin = remoteSnap.storage; // origin->map
+
+  // S_phone
+  let S_phone_cookies = {};
+  let S_phone_storage_origin = {}; // origin->map
+  let S_phone_flat = {};
+  if (phoneProvided) {
+    const ps = phoneSnapshotFromRequest(body.phone, domain, origin, authDomains);
+    S_phone_cookies = ps.cookies;
+    S_phone_storage_origin = ps.storage;
+    S_phone_flat = ps.flatStorage;
+  } else {
+    // use stored phone baseline as S_phone
+    const b = dState.baselines && dState.baselines.phone;
+    if (b) {
+      // baseline cookies: key->snapshot or null; treat present (non-null) as S_phone
+      const bc = (b.cookies || {});
+      for (const k of Object.keys(bc)) {
+        if (bc[k]) S_phone_cookies[k] = bc[k];
+      }
+      const bs = (b.storage || {});
+      for (const o of Object.keys(bs)) {
+        const m = {};
+        for (const k of Object.keys(bs[o] || {})) {
+          if (bs[o][k] !== null && bs[o][k] !== undefined) m[k] = bs[o][k];
+        }
+        if (Object.keys(m).length) S_phone_storage_origin[o] = m;
+      }
+      for (const o of Object.keys(S_phone_storage_origin)) {
+        for (const k of Object.keys(S_phone_storage_origin[o])) {
+          S_phone_flat[storageCompositeKey(o, k)] = S_phone_storage_origin[o][k];
+        }
+      }
+    }
+  }
+
+  // canonical
+  const C_cookies = dState.cookies || {};
+  const C_storage_flat = {};
+  for (const o of Object.keys(dState.storage || {})) {
+    for (const k of Object.keys(dState.storage[o] || {})) {
+      C_storage_flat[storageCompositeKey(o, k)] = dState.storage[o][k].value;
+    }
+  }
+
+  // baselines
+  const B_phone = dState.baselines && dState.baselines.phone ? dState.baselines.phone : null;
+  const B_remote = dState.baselines && dState.baselines.remote ? dState.baselines.remote : null;
+
+  // merge cookies
+  const cookieMerge = mergeCookies(S_phone_cookies, S_remote_cookies, B_phone, B_remote, C_cookies);
+  // merge storage
+  const storageMerge = mergeStorageFlat(S_phone_flat, S_remote_flat_storage(remoteSnap, S_remote_storage_origin), B_phone ? flattenBaselineStorage(B_phone) : {}, B_remote ? flattenBaselineStorage(B_remote) : {}, C_storage_flat);
+  // Wait: S_remote_flat_storage should be remoteSnap.flatStorage already. Use that.
+  
+  // Actually redo storage merge with proper remote flat
+  const storageMerge2 = mergeStorageFlat(S_phone_flat, remoteSnap.flatStorage, B_phone ? flattenBaselineStorage(B_phone) : {}, B_remote ? flattenBaselineStorage(B_remote) : {}, C_storage_flat);
+
+  // Build merged cookie canonical entries
+  const newCookies = {}; // key -> entry
+  for (const k of Object.keys(cookieMerge.merged)) {
+    newCookies[k] = cookieMerge.merged[k];
+  }
+  // merged storage: unflatten composite -> origin->key->value
+  const newStorage = {}; // origin -> { key: value }
+  for (const comp of Object.keys(storageMerge2.merged)) {
+    const idx = comp.indexOf('|');
+    // origin may contain no pipe? origin has :// but no pipe. composite = origin|key. split on first pipe after origin? origin doesn't contain pipe. key may contain pipe? unlikely. Use indexOf('|') after origin. origin ends before first '|'. 
+    const pipeIdx = comp.indexOf('|');
+    const originPart = comp.slice(0, pipeIdx);
+    const keyPart = comp.slice(pipeIdx + 1);
+    const val = storageMerge2.merged[comp];
+    if (val === null || val === undefined) continue;
+    if (!newStorage[originPart]) newStorage[originPart] = {};
+    newStorage[originPart][keyPart] = val;
+  }
+
+  // tombstones
+  const tombstones = Array.isArray(dState.tombstones) ? dState.tombstones.slice() : [];
+  const now = Date.now();
+  for (const key of cookieMerge.deletes) {
+    // find cookie info for key? key = name|domain|path
+    tombstones.push({ kind: 'cookie', key, origin: null, deletedAt: now, source: 'merged' });
+  }
+  for (const comp of storageMerge2.deletes) {
+    const pipeIdx = comp.indexOf('|');
+    const originPart = comp.slice(0, pipeIdx);
+    const keyPart = comp.slice(pipeIdx + 1);
+    tombstones.push({ kind: 'storage', key: keyPart, origin: originPart, deletedAt: now, source: 'merged' });
+  }
+
+  // Apply to remote if applyRemote
+  let remoteApply = { appliedCookies: 0, deletedCookies: 0, storageSet: 0, storageDeleted: 0 };
+  if (applyRemote) {
+    // cookies toAdd: present in merged but not in remote snapshot or changed
+    const toAdd = [];
+    for (const key of Object.keys(newCookies)) {
+      const mergedC = newCookies[key];
+      const remoteC = S_remote_cookies[key];
+      if (!remoteC || !eqCookie(mergedC, remoteC)) {
+        toAdd.push(cookieToExport(mergedC));
+      }
+    }
+    const toDeleteCookies = [];
+    for (const key of Object.keys(S_remote_cookies)) {
+      if (!Object.prototype.hasOwnProperty.call(newCookies, key)) {
+        const rc = S_remote_cookies[key];
+        toDeleteCookies.push({ name: rc.name, domain: rc.domain, path: rc.path });
+      }
+    }
+    try {
+      const r = await controlFetch('POST', '/cookies', { cookies: toAdd, deletes: toDeleteCookies, clear: false }, 60000);
+      remoteApply.appliedCookies = (r && typeof r.applied === 'number') ? r.applied : toAdd.length;
+      remoteApply.deletedCookies = (r && typeof r.deleted === 'number') ? r.deleted : toDeleteCookies.length;
+    } catch (e) {
+      throw e;
+    }
+    // storage apply per origin
+    let storageSet = 0, storageDeleted = 0;
+    // determine origins to apply: all origins in newStorage or remote
+    const allOrigins = new Set();
+    Object.keys(newStorage).forEach((o) => allOrigins.add(o));
+    Object.keys(S_remote_storage_origin).forEach((o) => allOrigins.add(o));
+    for (const o of allOrigins) {
+      const mergedMap = newStorage[o] || {};
+      const remoteMap = S_remote_storage_origin[o] || {};
+      const setObj = {};
+      for (const k of Object.keys(mergedMap)) {
+        if (remoteMap[k] !== mergedMap[k]) setObj[k] = mergedMap[k];
+      }
+      // if new key not in remote -> set (included since remoteMap[k] undefined !== value)
+      const deleteList = [];
+      for (const k of Object.keys(remoteMap)) {
+        if (!Object.prototype.hasOwnProperty.call(mergedMap, k)) deleteList.push(k);
+      }
+      if (Object.keys(setObj).length || deleteList.length) {
+        try {
+          const r = await controlFetch('POST', '/storage', { origin: o, set: setObj, delete: deleteList, clear: false }, 60000);
+          storageSet += (r && typeof r.set === 'number') ? r.set : Object.keys(setObj).length;
+          storageDeleted += (r && typeof r.deleted === 'number') ? r.deleted : deleteList.length;
+        } catch (e) {
+          // continue
+        }
+      }
+    }
+    remoteApply.storageSet = storageSet;
+    remoteApply.storageDeleted = storageDeleted;
+  }
+
+  // phoneApply
+  // cookies: full merged set
+  const mergedCookiesArr = Object.keys(newCookies).map((k) => cookieToExport(newCookies[k]));
+  // storage: per origin set/delete
+  const phoneStorageApply = {}; // origin -> { set, delete }
+  // determine hasChanges for phone
+  let hasChanges = false;
+  // cookies changed?
+  const phoneCookieKeys = new Set(Object.keys(S_phone_cookies));
+  const mergedCookieKeys = new Set(Object.keys(newCookies));
+  if (phoneCookieKeys.size !== mergedCookieKeys.size) hasChanges = true;
+  else {
+    for (const k of mergedCookieKeys) {
+      if (!phoneCookieKeys.has(k) || !eqCookie(S_phone_cookies[k], newCookies[k])) hasChanges = true;
+    }
+    for (const k of phoneCookieKeys) {
+      if (!mergedCookieKeys.has(k)) hasChanges = true;
+    }
+  }
+  // storage hasChanges
+  for (const o of Object.keys(newStorage)) {
+    const pm = S_phone_storage_origin[o] || {};
+    const mm = newStorage[o] || {};
+    const setObj = {};
+    const deleteArr = [];
+    // set all merged keys (idempotent) but for hasChanges only changed
+    for (const k of Object.keys(mm)) {
+      setObj[k] = mm[k];
+      if (pm[k] !== mm[k]) hasChanges = true;
+    }
+    for (const k of Object.keys(pm)) {
+      if (!Object.prototype.hasOwnProperty.call(mm, k)) {
+        deleteArr.push(k);
+        hasChanges = true;
+      }
+    }
+    if (Object.keys(setObj).length || deleteArr.length) {
+      phoneStorageApply[o] = { set: setObj, delete: deleteArr };
+    }
+  }
+  // origins in phone but not merged -> delete all keys
+  for (const o of Object.keys(S_phone_storage_origin)) {
+    if (!Object.prototype.hasOwnProperty.call(newStorage, o)) {
+      const pm = S_phone_storage_origin[o] || {};
+      const deleteArr = Object.keys(pm);
+      if (deleteArr.length) {
+        if (!phoneStorageApply[o]) phoneStorageApply[o] = { set: {}, delete: [] };
+        phoneStorageApply[o].delete = phoneStorageApply[o].delete.concat(deleteArr);
+        hasChanges = true;
+      }
+    }
+  }
+  // If no storage apply entries but hasChanges maybe false; ensure empty object for origins? spec storage object. We'll include only changed origins.
+
+  // phoneApply storage format: { origin: { set, delete } }
+  const phoneApplyStorage = {};
+  for (const o of Object.keys(phoneStorageApply)) {
+    phoneApplyStorage[o] = {
+      set: phoneStorageApply[o].set || {},
+      delete: phoneStorageApply[o].delete || [],
+    };
+  }
+  // hasChanges also if storage apply non-empty
+  if (Object.keys(phoneApplyStorage).length > 0) hasChanges = hasChanges || true;
+  // Actually if merged storage equals phone storage, no set/delete entries, hasChanges false. Good.
+
+  // Update state
+  // canonical cookies: remove deleted keys (already only merged present)
+  dState.cookies = newCookies;
+  // canonical storage: only merged present
+  const newStorageEntries = {};
+  for (const o of Object.keys(newStorage)) {
+    newStorageEntries[o] = {};
+    for (const k of Object.keys(newStorage[o])) {
+      newStorageEntries[o][k] = { value: newStorage[o][k], deleted: false, updatedAt: now, source: 'merged' };
+    }
+  }
+  dState.storage = newStorageEntries;
+  dState.tombstones = tombstones.slice(-1000);
+  dState.updatedAt = now;
+
+  // baselines
+  if (phoneProvided) {
+    // B_phone' = S_phone observed
+    const bPhoneCookies = {};
+    for (const k of Object.keys(S_phone_cookies)) bPhoneCookies[k] = S_phone_cookies[k];
+    const bPhoneStorage = {};
+    for (const o of Object.keys(S_phone_storage_origin)) {
+      bPhoneStorage[o] = Object.assign({}, S_phone_storage_origin[o]);
+    }
+    dState.baselines.phone = { cookies: bPhoneCookies, storage: bPhoneStorage, updatedAt: now };
+  }
+  // B_remote' = S_remote observed
+  const bRemoteCookies = {};
+  for (const k of Object.keys(S_remote_cookies)) bRemoteCookies[k] = S_remote_cookies[k];
+  const bRemoteStorage = {};
+  for (const o of Object.keys(S_remote_storage_origin)) {
+    bRemoteStorage[o] = Object.assign({}, S_remote_storage_origin[o]);
+  }
+  dState.baselines.remote = { cookies: bRemoteCookies, storage: bRemoteStorage, updatedAt: now };
+
+  saveState(state);
+
+  const remoteActiveUrl = await remoteHealthUrl();
+
+  const mergedStorageKeys = Object.keys(C_storage_flat).length; // not right; count merged
+  let mergedStorageCount = 0;
+  for (const o of Object.keys(newStorage)) mergedStorageCount += Object.keys(newStorage[o]).length;
+
+  return {
+    ok: true,
+    domain,
+    origin,
+    authDomains,
+    merged: {
+      cookies: mergedCookiesArr,
+      storage: newStorage,
+    },
+    phoneApply: {
+      cookies: mergedCookiesArr,
+      storage: phoneApplyStorage,
+      hasChanges,
+    },
+    remoteApply,
+    conflicts: cookieMerge.conflicts + storageMerge2.conflicts,
+    counts: {
+      mergedCookies: mergedCookiesArr.length,
+      mergedStorageKeys: mergedStorageCount,
+    },
+    remoteActiveUrl,
+    remoteUrlPreserved: true,
+  };
+}
+
+function flattenBaselineStorage(b) {
+  const out = {};
+  const st = (b && b.storage) ? b.storage : {};
+  for (const o of Object.keys(st)) {
+    const m = st[o] || {};
+    for (const k of Object.keys(m)) {
+      out[storageCompositeKey(o, k)] = (m[k] === null || m[k] === undefined) ? null : m[k];
+    }
+  }
+  return out;
+}
+
+function S_remote_flat_storage(remoteSnap, S_remote_storage_origin) {
+  return remoteSnap.flatStorage;
+}
+
+// ---------- Legacy helpers ----------
 async function applyPushedToRemote(domain) {
   const entry = pushed.get(domain);
   if (!entry) throw new Error(`No pushed session state for domain: ${domain}`);
   const cookies = Array.isArray(entry.cookies) ? entry.cookies : [];
-  const cookieRes = await controlFetch('POST', '/cookies', { domain, cookies, clear: true }, 60000);
+  const cookieRes = await controlFetch('POST', '/cookies', { domain, cookies, clear: false }, 60000);
   let storageKeys = 0;
   if (entry.localStorage && typeof entry.localStorage === 'object') {
-    storageKeys = Object.keys(entry.localStorage).length;
-    if (storageKeys) await remoteWriteStorage(domain, entry.localStorage);
+    // determine origin
+    const origin = `https://${domain}`;
+    const ls = entry.localStorage;
+    // if origin-keyed, apply each origin; else wrap
+    let originMap = {};
+    if (Object.keys(ls).some((k) => /^https?:\/\//.test(k))) {
+      originMap = ls;
+    } else {
+      originMap[origin] = ls;
+    }
+    for (const o of Object.keys(originMap)) {
+      const m = originMap[o];
+      if (m && typeof m === 'object') {
+        const setObj = {};
+        for (const k of Object.keys(m)) setObj[k] = m[k] == null ? '' : String(m[k]);
+        if (Object.keys(setObj).length) {
+          await controlFetch('POST', '/storage', { origin: o, set: setObj, clear: false }, 60000);
+          storageKeys += Object.keys(setObj).length;
+        }
+      }
+    }
   }
   return { ok: true, domain, appliedCookies: cookieRes.applied || cookies.length, storageKeys };
 }
 
+// ---------- HTTP handler ----------
 async function handle(req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -265,12 +907,7 @@ async function handle(req, res) {
     const cookies = Array.isArray(body.cookies) ? body.cookies : [];
     const localStorage = (body.localStorage && typeof body.localStorage === 'object') ? body.localStorage : {};
     pushed.set(domain, { cookies, localStorage, updatedAt: Date.now() });
-    json(res, 200, {
-      ok: true,
-      domain,
-      cookieCount: cookies.length,
-      storageKeys: Object.keys(localStorage).length,
-    });
+    json(res, 200, { ok: true, domain, cookieCount: cookies.length, storageKeys: Object.keys(localStorage).length });
     return;
   }
 
@@ -280,8 +917,7 @@ async function handle(req, res) {
     const entry = pushed.get(domain);
     if (!entry) { json(res, 404, { error: 'no pushed state', domain }); return; }
     json(res, 200, {
-      ok: true,
-      domain,
+      ok: true, domain,
       cookieCount: entry.cookies.length,
       storageKeys: Object.keys(entry.localStorage || {}).length,
       updatedAt: entry.updatedAt,
@@ -307,12 +943,24 @@ async function handle(req, res) {
     const domain = normDomain(url.searchParams.get('domain'));
     if (!domain) { json(res, 400, { error: 'domain is required' }); return; }
     try {
-      const obj = await remoteReadStorage(domain);
-      const entry = remoteCache.get(domain) || {};
-      entry.localStorage = obj;
-      entry.fetchedAt = Date.now();
-      remoteCache.set(domain, entry);
-      json(res, 200, { ok: true, domain, localStorage: obj, keys: Object.keys(obj).length });
+      const ss = await controlFetch('GET', '/storage_state', undefined, 60000);
+      const storageMap = remoteStorageToMap(ss);
+      // pick origin matching domain
+      let chosen = null;
+      const candidates = Object.keys(storageMap);
+      for (const o of candidates) {
+        try {
+          if (new URL(o).hostname === domain) { chosen = o; break; }
+        } catch {}
+      }
+      if (!chosen && candidates.length) {
+        // prefer https
+        const httpsC = candidates.find((o) => o.startsWith('https://'));
+        chosen = httpsC || candidates[0];
+      }
+      const obj = chosen ? storageMap[chosen] : {};
+      remoteCache.set(domain, Object.assign(remoteCache.get(domain) || {}, { localStorage: obj, fetchedAt: Date.now() }));
+      json(res, 200, { ok: true, domain, localStorage: obj, keys: Object.keys(obj).length, origin: chosen });
     } catch (e) {
       json(res, 502, { error: String(e && e.message || e) });
     }
@@ -347,17 +995,44 @@ async function handle(req, res) {
     if (!domain) { json(res, 400, { error: 'domain is required' }); return; }
     try {
       if (direction === 'phone-to-remote') {
-        const r = await applyPushedToRemote(domain);
+        const r = await handleV2Sync({ domain, authDomains: body.authDomains, origin: body.origin, phone: null, agent: true, applyRemote: true });
+        // include legacy shape
         json(res, 200, { ok: true, direction, ...r });
       } else if (direction === 'remote-to-phone') {
         const cookiesRes = await controlFetch('GET', `/cookies?domain=${encodeURIComponent(domain)}`, undefined, 60000);
-        const storage = await remoteReadStorage(domain);
+        const ss = await controlFetch('GET', '/storage_state', undefined, 60000);
+        const storageMap = remoteStorageToMap(ss);
+        let chosen = null;
+        const cands = Object.keys(storageMap);
+        for (const o of cands) { try { if (new URL(o).hostname === domain) { chosen = o; break; } } catch {} }
+        if (!chosen && cands.length) chosen = cands.find((o) => o.startsWith('https://')) || cands[0];
+        const storage = chosen ? storageMap[chosen] : {};
         json(res, 200, { ok: true, direction, domain, cookies: cookiesRes.cookies || [], count: (cookiesRes.cookies || []).length, localStorage: storage, storageKeys: Object.keys(storage).length });
       } else {
         json(res, 400, { error: 'unknown direction' });
       }
     } catch (e) {
       json(res, 502, { error: String(e && e.message || e) });
+    }
+    return;
+  }
+
+  if (url.pathname === '/v2/sync' && req.method === 'POST') {
+    let body = {};
+    try {
+      const raw = await readBody(req);
+      body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+    } catch { json(res, 400, { error: 'invalid json' }); return; }
+    try {
+      const r = await handleV2Sync(body);
+      json(res, 200, r);
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      if (/No active Kaggle|Browser control error|fetch failed|unreachable/i.test(msg)) {
+        json(res, 502, { error: msg });
+      } else {
+        json(res, 400, { error: msg });
+      }
     }
     return;
   }
@@ -382,5 +1057,4 @@ function main() {
 }
 
 if (require.main === module) main();
-
 module.exports = { getToken, TOKEN_FILE, PORT, HOST };

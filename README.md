@@ -41,15 +41,20 @@ logins.
 6. Tap **Sync now** to push phone state to the relay and apply it to the
    remote browser. **Auto sync** only pushes periodically in the background.
 7. Agent/server commands:
-   - `session-sync apply-remote <domain>`
+   - `session-sync sync <domain> [origin]` (bidirectional v2 merge)
+   - `session-sync remote-to-phone <domain>` (alias)
+   - `session-sync apply-remote <domain>` (deprecated, add-only)
    - `session-sync remote-cookies <domain>`
    - `session-sync remote-storage <domain>`
    - HTTP API on `http://127.0.0.1:8787` with
-     `Authorization: Bearer <token>`
+     `Authorization: Bearer <token>` (new primary: `POST /v2/sync`)
 
-**Sync now vs auto-sync:** "Sync now" pushes phone cookies/storage to the
-relay, applies them to the remote browser, then pulls remote cookies/storage
-back. Auto-sync pushes phone state only (page load + every 30 seconds).
+**v2 behavior:** "Sync now" runs a single atomic 3-way merge per domain
+(primary + auth domains: accounts.google.com, google.com, gmail.com).
+Cookies and localStorage are merged with per-source baselines (remote wins on
+conflict); deletions propagate both ways; no `clear:true`. Auto-sync runs
+every 10 seconds bidirectionally with debounce and transient OAuth-host
+handling. localStorage is scoped to the exact origin.
 
 ## CAPTCHA Relay setup
 

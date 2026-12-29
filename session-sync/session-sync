@@ -36,6 +36,8 @@ function usage(code = 0) {
   session-sync remote-cookies <domain>
   session-sync remote-storage <domain>
   session-sync apply-remote <domain>
+  session-sync sync <domain> [origin]
+  session-sync remote-to-phone <domain>
   session-sync token-path
   session-sync server   (foreground)
 `;
@@ -134,6 +136,16 @@ async function main() {
     if (!domain) usage(2);
     const d = await req('POST', '/remote/apply', { domain });
     console.log(JSON.stringify(d));
+    return;
+  }
+  if (cmd === 'sync' || cmd === 'remote-to-phone') {
+    const domain = args[0];
+    if (!domain) usage(2);
+    const origin = args[1];
+    const body = { domain, authDomains: ["accounts.google.com","google.com","gmail.com"], phone: null, applyRemote: true };
+    if (origin) body.origin = origin;
+    const d = await req('POST', '/v2/sync', body);
+    console.log(JSON.stringify(d, null, 2));
     return;
   }
   if (cmd === 'token-path') {
