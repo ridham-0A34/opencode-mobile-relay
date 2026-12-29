@@ -548,9 +548,8 @@ public class MainActivity extends Activity {
                     // Apply phoneApply cookies
                     if (phoneApply != null) {
                         JSONArray paCookies = phoneApply.optJSONArray("cookies");
-                        if (paCookies != null) {
-                            applyCookiesToPhone(paCookies);
-                        }
+                        JSONArray paDeleted = phoneApply.optJSONArray("deletedCookies");
+                        applyCookiesToPhone(paCookies, paDeleted);
                         JSONObject paStorage = phoneApply.optJSONObject("storage");
                         if (paStorage != null) {
                             JSONArray names = paStorage.names();
@@ -605,39 +604,66 @@ public class MainActivity extends Activity {
     }
 
     private void applyCookiesToPhone(final JSONArray cookies) {
+        applyCookiesToPhone(cookies, null);
+    }
+
+    private void applyCookiesToPhone(final JSONArray cookies, final JSONArray deleted) {
         final CountDownLatch latch = new CountDownLatch(1);
         runOnUi(new Runnable() {
             @Override
             public void run() {
                 try {
                     CookieManager cm = CookieManager.getInstance();
-                    for (int i = 0; i < cookies.length(); i++) {
-                        try {
-                            JSONObject c = cookies.getJSONObject(i);
-                            String name = c.optString("name");
-                            String value = c.optString("value");
-                            if (name.isEmpty()) continue;
-                            String domain = c.optString("domain");
-                            boolean secure = c.optBoolean("secure");
-                            String url = (secure ? "https://" : "http://") + (domain.isEmpty() ? currentDomain() : domain) + "/";
-                            StringBuilder sb = new StringBuilder();
-                            sb.append(name).append("=").append(value);
-                            if (!domain.isEmpty()) sb.append("; Domain=").append(domain);
-                            String path = c.optString("path", "/");
-                            if (path.isEmpty()) path = "/";
-                            sb.append("; Path=").append(path);
-                            if (secure) sb.append("; Secure");
-                            if (c.optBoolean("httpOnly")) sb.append("; HttpOnly");
-                            double expires = c.optDouble("expires", -1);
-                            if (expires > 0) {
-                                long now = System.currentTimeMillis() / 1000L;
-                                long maxAge = (long) expires - now;
-                                if (maxAge > 0) sb.append("; Max-Age=").append(maxAge);
-                            }
-                            String sameSite = c.optString("sameSite");
-                            if (!sameSite.isEmpty() && !sameSite.equalsIgnoreCase("null")) sb.append("; SameSite=").append(sameSite);
-                            cm.setCookie(url, sb.toString());
-                        } catch (Exception ignored) {}
+                    if (cookies != null) {
+                        for (int i = 0; i < cookies.length(); i++) {
+                            try {
+                                JSONObject c = cookies.getJSONObject(i);
+                                String name = c.optString("name");
+                                String value = c.optString("value");
+                                if (name.isEmpty()) continue;
+                                String domain = c.optString("domain");
+                                boolean secure = c.optBoolean("secure");
+                                String url = (secure ? "https://" : "http://") + (domain.isEmpty() ? currentDomain() : domain) + "/";
+                                StringBuilder sb = new StringBuilder();
+                                sb.append(name).append("=").append(value);
+                                if (!domain.isEmpty()) sb.append("; Domain=").append(domain);
+                                String path = c.optString("path", "/");
+                                if (path.isEmpty()) path = "/";
+                                sb.append("; Path=").append(path);
+                                if (secure) sb.append("; Secure");
+                                if (c.optBoolean("httpOnly")) sb.append("; HttpOnly");
+                                double expires = c.optDouble("expires", -1);
+                                if (expires > 0) {
+                                    long now = System.currentTimeMillis() / 1000L;
+                                    long maxAge = (long) expires - now;
+                                    if (maxAge > 0) sb.append("; Max-Age=").append(maxAge);
+                                }
+                                String sameSite = c.optString("sameSite");
+                                if (!sameSite.isEmpty() && !sameSite.equalsIgnoreCase("null")) sb.append("; SameSite=").append(sameSite);
+                                cm.setCookie(url, sb.toString());
+                            } catch (Exception ignored) {}
+                        }
+                    }
+                    if (deleted != null) {
+                        for (int i = 0; i < deleted.length(); i++) {
+                            try {
+                                JSONObject c = deleted.getJSONObject(i);
+                                String name = c.optString("name");
+                                if (name.isEmpty()) continue;
+                                String domain = c.optString("domain");
+                                String path = c.optString("path", "/");
+                                if (path.isEmpty()) path = "/";
+                                boolean secure = c.optBoolean("secure", true);
+                                String scheme = secure ? "https://" : "http://";
+                                String host = domain.isEmpty() ? currentDomain() : domain;
+                                String url = scheme + host + "/";
+                                String expired = name + "=; Path=" + path + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT";
+                                cm.setCookie(url, expired);
+                                if (!domain.isEmpty()) {
+                                    cm.setCookie(url, name + "=; Domain=" + domain + "; Path=" + path + "; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+                                }
+                            } catch (Exception ignored) {}
+                        }
                     }
                     cm.flush();
                 } catch (Exception ignored) {}
