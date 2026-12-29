@@ -202,6 +202,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class MainActivity extends Activity {
@@ -249,8 +250,8 @@ public class MainActivity extends Activity {
         syncButton = findViewById(R.id.sync_button);
         webView = findViewById(R.id.webview);
         modeGroup = findViewById(R.id.mode_group);
-        modeRemote = findViewById(R.id.mode_remote);
-        modeLocal = findViewById(R.id.mode_local);
+        remoteRadio = findViewById(R.id.mode_remote);
+        localRadio = findViewById(R.id.mode_local);
 
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         urlField.setText(prefs.getString("url", "https://www.google.com"));
@@ -258,8 +259,8 @@ public class MainActivity extends Activity {
         tokenField.setText(prefs.getString("token", ""));
         autoSync.setChecked(prefs.getBoolean("auto", false));
         boolean remote = prefs.getBoolean("remote_mode", true);
-        if (modeRemote != null) modeRemote.setChecked(remote);
-        if (modeLocal != null) modeLocal.setChecked(!remote);
+        if (remoteRadio != null) remoteRadio.setChecked(remote);
+        if (localRadio != null) localRadio.setChecked(!remote);
         appliedVersion = prefs.getString("applied_version", "0");
 
         // mode toggle (added via layout? we'll add radio buttons programmatically if missing)
@@ -723,8 +724,6 @@ public class MainActivity extends Activity {
                                 }
                             }
                         }
-                        // applySucceeded tracked via a final var
-                        final boolean applySucceeded = applyOk;
                         boolean hasChanges = phoneApply.optBoolean("hasChanges", false);
                         if (hasChanges && origin != null && origin.equals(normalizeOrigin(currentUrl()))) {
                             long now = System.currentTimeMillis();
@@ -842,74 +841,77 @@ public class MainActivity extends Activity {
 
     private boolean applyLocalStorageToPhone(final JSONObject obj) {
         if (obj == null) return true;
-        final CountDownLatch latch = new CountDownLatch(1);
+        final CountDownLatch done = new CountDownLatch(1);
         final AtomicReference<Boolean> okRef = new AtomicReference<>(Boolean.TRUE);
-        runOnUi(new Runnable() {
+        Runnable dispatch = new Runnable() {
             @Override
-            public void run() {
-                try {
-                    if (webView == null) { okRef.set(Boolean.FALSE); latch.countDown(); return; }
-                    JSONObject set = obj.optJSONObject("set");
-                    JSONArray del = obj.optJSONArray("delete");
-                    final List<CountDownLatch> cbs = new ArrayList<CountDownLatch>();
-                    if (set != null) {
-                        JSONArray sn = set.names();
-                        if (sn != null) {
-                            for (int i = 0; i < sn.length(); i++) {
-                                String key = sn.getString(i);
-                                String val = set.optString(key);
-                                final CountDownLatch cl = new CountDownLatch(1);
-                                cbs.add(cl);
-                                String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
-                                webView.evaluateJavascript(js, new ValueCallback<String>() {
-                                    @Override public void onReceiveValue(String value) { cl.countDown(); }
-                                });
-                            }
-                        }
-                    } else {
-                        JSONArray names = obj.names();
-                        if (names != null) {
-                            for (int i = 0; i < names.length(); i++) {
-                                String key = names.getString(i);
-                                if (key.equals("set") || key.equals("delete")) continue;
-                                String val = obj.optString(key);
-                                final CountDownLatch cl = new CountDownLatch(1);
-                                cbs.add(cl);
-                                String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
-                                webView.evaluateJavascript(js, new ValueCallback<String>() {
-                                    @Override public void onReceiveValue(String value) { cl.countDown(); }
-                                });
-                            }
-                        }
-                    }
-                    if (del != null) {
-                        for (int i = 0; i < del.length(); i++) {
-                            String key = del.getString(i);
-                            final CountDownLatch cl = new CountDownLatch(1);
-                            cbs.add(cl);
-                            String js = "localStorage.removeItem(" + JSONObject.quote(key) + ");";
-                            webView.evaluateJavascript(js, new ValueCallback<String>() {
-                                @Override public void onReceiveValue(String value) { cl.countDown(); }
-                            });
-                        }
-                    }
-                    // wait for all callbacks with bounded timeout
-                    for (CountDownLatch cl : cbs) {
-                        try {
-                            if (!cl.await(3, TimeUnit.SECONDS)) okRef.set(Boolean.FALSE);
-                        } catch (InterruptedException ignored) { okRef.set(Boolean.FALSE); }
-                    }
-                } catch (Exception e) {
-                    okRef.set(Boolean.FALSE);
-                } finally {
-                    latch.countDown();
-                }
-            }
-        });
+            public void run() { dispatchLocalStorageApply(obj, done, okRef); }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatch.run();
+            return true;
+        }
+        runOnUi(dispatch);
         try {
-            if (!latch.await(8, TimeUnit.SECONDS)) okRef.set(Boolean.FALSE);
+            if (!done.await(8, TimeUnit.SECONDS)) okRef.set(Boolean.FALSE);
         } catch (InterruptedException ignored) { okRef.set(Boolean.FALSE); }
         return okRef.get() != null && okRef.get();
+    }
+
+    private void dispatchLocalStorageApply(final JSONObject obj, final CountDownLatch done, final AtomicReference<Boolean> okRef) {
+        try {
+            if (webView == null) { okRef.set(Boolean.FALSE); done.countDown(); return; }
+            List<String> scripts = new ArrayList<String>();
+            List<String> keys = new ArrayList<String>();
+            JSONObject set = obj.optJSONObject("set");
+            JSONArray del = obj.optJSONArray("delete");
+            if (set != null) {
+                JSONArray sn = set.names();
+                if (sn != null) {
+                    for (int i = 0; i < sn.length(); i++) {
+                        String key = sn.getString(i);
+                        keys.add(JSONObject.quote(key) + "," + JSONObject.quote(set.optString(key)));
+                    }
+                }
+            } else {
+                JSONArray names = obj.names();
+                if (names != null) {
+                    for (int i = 0; i < names.length(); i++) {
+                        String key = names.getString(i);
+                        if (key.equals("set") || key.equals("delete")) continue;
+                        keys.add(JSONObject.quote(key) + "," + JSONObject.quote(obj.optString(key)));
+                    }
+                }
+            }
+            for (String kv : keys) {
+                scripts.add("(function(){try{localStorage.setItem(" + kv + ");return true;}catch(e){return false;}})()");
+            }
+            if (del != null) {
+                for (int i = 0; i < del.length(); i++) {
+                    String key = del.getString(i);
+                    scripts.add("(function(){try{localStorage.removeItem(" + JSONObject.quote(key) + ");return true;}catch(e){return false;}})()");
+                }
+            }
+            if (scripts.isEmpty()) { done.countDown(); return; }
+            final AtomicInteger remaining = new AtomicInteger(scripts.size());
+            for (String js : scripts) {
+                try {
+                    webView.evaluateJavascript(js, new ValueCallback<String>() {
+                        @Override
+                        public void onReceiveValue(String value) {
+                            if (value == null || !"true".equals(value.trim())) okRef.set(Boolean.FALSE);
+                            if (remaining.decrementAndGet() == 0) done.countDown();
+                        }
+                    });
+                } catch (Exception e) {
+                    okRef.set(Boolean.FALSE);
+                    if (remaining.decrementAndGet() == 0) done.countDown();
+                }
+            }
+        } catch (Exception e) {
+            okRef.set(Boolean.FALSE);
+            done.countDown();
+        }
     }
 
     private void status(final String s) {
