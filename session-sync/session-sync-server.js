@@ -46,6 +46,22 @@ function log(...args) {
 }
 
 function normDomain(d) { return String(d || '').trim().replace(/^\./, '').toLowerCase(); }
+function normalizeOrigin(o) {
+  if (!o) return null;
+  let s = String(o).trim();
+  if (!/^https?:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const scheme = u.protocol.replace(':', '').toLowerCase();
+    let host = u.hostname.toLowerCase();
+    if (u.port && !((scheme === 'https' && u.port === '443') || (scheme === 'http' && u.port === '80'))) {
+      host = host + ':' + u.port;
+    }
+    return `${scheme}://${host}`;
+  } catch {
+    return null;
+  }
+}
 
 function matchesDomain(cookie, domain) {
   const cd = String((cookie && cookie.domain) || '').replace(/^\./, '').toLowerCase();
@@ -197,7 +213,7 @@ function saveState(state) {
 }
 
 function emptyDomainState() {
-  return { cookies: {}, storage: {}, baselines: { phone: null, remote: null }, tombstones: [], updatedAt: Date.now() };
+  return { cookies: {}, storage: {}, baselines: { phone: null, remote: null }, tombstones: [], phoneApplied: { version: 0, cookies: {}, storage: {} }, lastSent: null, updatedAt: Date.now() };
 }
 
 function getDomainState(state, domain) {
@@ -207,6 +223,11 @@ function getDomainState(state, domain) {
   if (!d.storage) d.storage = {};
   if (!d.baselines) d.baselines = { phone: null, remote: null };
   if (!Array.isArray(d.tombstones)) d.tombstones = [];
+  if (!d.phoneApplied || typeof d.phoneApplied !== 'object') d.phoneApplied = { version: 0, cookies: {}, storage: {} };
+  if (!d.phoneApplied.cookies) d.phoneApplied.cookies = {};
+  if (!d.phoneApplied.storage) d.phoneApplied.storage = {};
+  if (d.phoneApplied.version === undefined) d.phoneApplied.version = 0;
+  if (d.lastSent === undefined) d.lastSent = null;
   return d;
 }
 
@@ -601,6 +622,15 @@ function phoneSnapshotFromRequest(phone, domain, origin, authDomains) {
 
 // ---------- /v2/sync handler logic ----------
 async function handleV2Sync(body) {
+  if (body && body.origin) body.origin = normalizeOrigin(body.origin) || body.origin;
+  if (body && body.phone && body.phone.localStorage && typeof body.phone.localStorage === 'object') {
+    const nls = {};
+    for (const k of Object.keys(body.phone.localStorage)) {
+      const no = normalizeOrigin(k);
+      nls[no || k] = body.phone.localStorage[k];
+    }
+    body.phone.localStorage = nls;
+  }
   const domain = normDomain(body.domain);
   if (!domain) throw new Error('domain is required');
   const authDomains = Array.isArray(body.authDomains) && body.authDomains.length
@@ -942,6 +972,157 @@ function S_remote_flat_storage(remoteSnap, S_remote_storage_origin) {
   return remoteSnap.flatStorage;
 }
 
+
+async function handleV3Sync(body) {
+  if (body && body.origin) body.origin = normalizeOrigin(body.origin) || body.origin;
+  if (body && body.phone && body.phone.localStorage && typeof body.phone.localStorage === 'object') {
+    const nls = {};
+    for (const k of Object.keys(body.phone.localStorage)) {
+      const no = normalizeOrigin(k);
+      nls[no || k] = body.phone.localStorage[k];
+    }
+    body.phone.localStorage = nls;
+  }
+  const appliedVersion = (body && body.phone && typeof body.phone.appliedVersion === 'number') ? body.phone.appliedVersion : 0;
+
+  const state = loadState();
+  const dState = getDomainState(state, normDomain(body.domain));
+  const lastSent = dState.lastSent;
+  const phoneApplied = dState.phoneApplied || { version: 0, cookies: {}, storage: {} };
+
+  // ack transitions
+  if (lastSent && appliedVersion === lastSent.version) {
+    // fold lastSent into phoneApplied
+    phoneApplied.version = lastSent.version;
+    phoneApplied.cookies = Object.assign({}, lastSent.cookies || {});
+    phoneApplied.storage = JSON.parse(JSON.stringify(lastSent.storage || {}));
+    dState.lastSent = null;
+  } else if (lastSent && appliedVersion > (lastSent.version || 0)) {
+    phoneApplied.version = appliedVersion;
+    if (lastSent.cookies) phoneApplied.cookies = Object.assign({}, lastSent.cookies);
+    if (lastSent.storage) phoneApplied.storage = JSON.parse(JSON.stringify(lastSent.storage));
+    dState.lastSent = null;
+  } else if (lastSent && appliedVersion < (lastSent.version || 0)) {
+    // do not fold; resend pending later
+  } else if (!lastSent) {
+    // compute fresh delta from merged state vs phoneApplied
+  }
+
+  // Delegate merge to handleV2Sync logic by calling it, but we need phoneApplied ledger update.
+  // We'll run the v2 merge internally by invoking handleV2Sync with a flag? Instead, replicate call but capture result.
+  const v2Result = await handleV2Sync(body);
+  // Now adjust phoneApply to delta based on phoneApplied ledger + ack transitions.
+  const domain = normDomain(body.domain);
+  const dState2 = getDomainState(state, domain);
+
+  // Determine lastSent resend
+  const stillPending = dState2.lastSent;
+  let phoneApply;
+  let newVersion;
+  if (stillPending && appliedVersion < (stillPending.version || 0)) {
+    // resend pending, plus any new deletes
+    newVersion = stillPending.version;
+    phoneApply = {
+      version: newVersion,
+      cookies: (stillPending.cookiesDelta || []).slice(),
+      deletedCookies: (stillPending.deletedCookies || []).slice(),
+      storage: JSON.parse(JSON.stringify(stillPending.storageDelta || {})),
+      hasChanges: true,
+    };
+    // add newly discovered deletes from merged state vs phoneApplied
+    const mergedCookieKeys = new Set((v2Result.merged.cookies || []).map((c) => `${c.name}|${String(c.domain).toLowerCase()}|${c.path}`));
+    const newDeletes = [];
+    for (const k of Object.keys(phoneApplied.cookies || {})) {
+      if (!mergedCookieKeys.has(k)) {
+        const pc = phoneApplied.cookies[k];
+        newDeletes.push({ name: pc.name, domain: pc.domain, path: pc.path });
+      }
+    }
+    if (newDeletes.length) {
+      const existing = new Set((phoneApply.deletedCookies || []).map((d) => `${d.name}|${String(d.domain).toLowerCase()}|${d.path}`));
+      for (const nd of newDeletes) {
+        if (!existing.has(`${nd.name}|${String(nd.domain).toLowerCase()}|${nd.path}`)) phoneApply.deletedCookies.push(nd);
+      }
+    }
+  } else {
+    // fresh delta
+    newVersion = (phoneApplied.version || 0) + 1;
+    // cookies delta: merged cookies absent/differ from phoneApplied.cookies
+    const paCookies = [];
+    for (const c of (v2Result.merged.cookies || [])) {
+      const key = `${c.name}|${String(c.domain).toLowerCase()}|${c.path}`;
+      const prev = (phoneApplied.cookies || {})[key];
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(c)) paCookies.push(c);
+    }
+    // deletedCookies: phoneApplied keys absent from merged
+    const mergedKeys = new Set((v2Result.merged.cookies || []).map((c) => `${c.name}|${String(c.domain).toLowerCase()}|${c.path}`));
+    const deletedCookies = [];
+    for (const k of Object.keys(phoneApplied.cookies || {})) {
+      if (!mergedKeys.has(k)) {
+        const pc = phoneApplied.cookies[k];
+        deletedCookies.push({ name: pc.name, domain: pc.domain, path: pc.path });
+      }
+    }
+    // storage delta
+    const phoneApplyStorage = {};
+    const mergedStorage = v2Result.merged.storage || {};
+    const paStorage = phoneApplied.storage || {};
+    for (const origin of Object.keys(mergedStorage)) {
+      const mm = mergedStorage[origin] || {};
+      const pm = paStorage[origin] || {};
+      const setObj = {};
+      const delArr = [];
+      for (const k of Object.keys(mm)) {
+        if (pm[k] !== mm[k]) setObj[k] = mm[k];
+      }
+      for (const k of Object.keys(pm)) {
+        if (!Object.prototype.hasOwnProperty.call(mm, k)) delArr.push(k);
+      }
+      if (Object.keys(setObj).length || delArr.length) {
+        phoneApplyStorage[origin] = { set: setObj, delete: delArr };
+      }
+    }
+    // origins in phoneApplied but not merged
+    for (const origin of Object.keys(paStorage)) {
+      if (!Object.prototype.hasOwnProperty.call(mergedStorage, origin)) {
+        const delArr = Object.keys(paStorage[origin] || {});
+        if (delArr.length) {
+          if (!phoneApplyStorage[origin]) phoneApplyStorage[origin] = { set: {}, delete: [] };
+          phoneApplyStorage[origin].delete = phoneApplyStorage[origin].delete.concat(delArr);
+        }
+      }
+    }
+    const hasChanges = paCookies.length > 0 || deletedCookies.length > 0 || Object.keys(phoneApplyStorage).length > 0;
+    phoneApply = {
+      version: newVersion,
+      cookies: paCookies,
+      deletedCookies: deletedCookies,
+      storage: phoneApplyStorage,
+      hasChanges,
+    };
+    // store lastSent
+    dState2.lastSent = {
+      version: newVersion,
+      cookiesDelta: paCookies,
+      deletedCookies: deletedCookies,
+      storageDelta: phoneApplyStorage,
+      cookies: Object.fromEntries((v2Result.merged.cookies || []).map((c) => [`${c.name}|${String(c.domain).toLowerCase()}|${c.path}`, c])),
+      storage: JSON.parse(JSON.stringify(mergedStorage)),
+    };
+  }
+
+  // Update phoneApplied ledger in state only after ack (handled on next sync). But store merged phoneApplied? Keep unchanged until ack.
+  // However we need to update canonical/baselines already done by handleV2Sync (it saved state). 
+  // Re-save state with lastSent + phoneApplied.
+  dState2.phoneApplied = phoneApplied;
+  // lastSent already set above
+  saveState(state);
+
+  // Replace phoneApply in v2Result with our computed one
+  v2Result.phoneApply = phoneApply;
+  return v2Result;
+}
+
 // ---------- Legacy helpers ----------
 async function applyPushedToRemote(domain) {
   const entry = pushed.get(domain);
@@ -976,6 +1157,177 @@ async function applyPushedToRemote(domain) {
 }
 
 // ---------- HTTP handler ----------
+
+async function refreshRemoteSession() {
+  const sessionFile = SESSION_FILE;
+  let session = loadSession();
+  const result = {
+    remoteSession: !!session,
+    controlReachable: false,
+    activeUrl: '',
+    liveUrl: session ? (session.liveUrl || '') : '',
+    vncPassword: session ? (session.vncPassword || '') : '',
+    updatedAt: Date.now(),
+    tunnelRefreshed: false,
+  };
+  // probe
+  async function probe(s) {
+    if (!s || !s.controlUrl || !s.controlToken) return false;
+    try {
+      const res = await fetch(s.controlUrl + '/health', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${s.controlToken}` },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (res.ok) {
+        try {
+          const d = await res.json();
+          if (d && d.url) result.activeUrl = String(d.url);
+        } catch {}
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+  if (session && await probe(session)) {
+    result.controlReachable = true;
+    result.remoteSession = true;
+    result.liveUrl = session.liveUrl || result.liveUrl;
+    result.vncPassword = session.vncPassword || result.vncPassword;
+    result.updatedAt = Date.now();
+    return result;
+  }
+  // refresh from SSE
+  const kaggleToken = (() => {
+    try { return fs.readFileSync(path.join(HOME, '.kaggle', 'access_token'), 'utf8').trim(); } catch { return ''; }
+  })();
+  if (!kaggleToken) {
+    result.updatedAt = Date.now();
+    return result;
+  }
+  const ref = session && session.ref ? session.ref : 'mxffgamer/opencode-live-browser';
+  const parts = ref.split('/');
+  const owner = parts[0] || 'mxffgamer';
+  const slug = parts.slice(1).join('/') || 'opencode-live-browser';
+  // SSE
+  let text = '';
+  try {
+    const res = await fetch(`https://api.kaggle.com/v1/kernels/logs/stream/${owner}/${slug}`, {
+      headers: { Authorization: `Bearer ${kaggleToken}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.ok && res.body) {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let idleTimer = null;
+      let done = false;
+      const deadline = Date.now() + 10000;
+      while (!done && Date.now() < deadline) {
+        const r = await Promise.race([
+          reader.read(),
+          new Promise((resolve) => { idleTimer = setTimeout(() => resolve({ done: true, value: undefined }), 1200); }),
+        ]);
+        if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        if (r.done) { done = true; break; }
+        if (r.value) text += dec.decode(r.value, { stream: true });
+      }
+      try { reader.cancel(); } catch {}
+    }
+  } catch {}
+  // parse markers from SSE
+  let parsed = '';
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith('data:')) {
+      const payload = line.slice(5).trim();
+      try {
+        const obj = JSON.parse(payload);
+        if (obj && typeof obj.data === 'string') parsed += obj.data;
+        else parsed += payload + '\n';
+      } catch {
+        parsed += payload + '\n';
+      }
+    } else {
+      parsed += line + '\n';
+    }
+  }
+  // fallback to ListKernelSessionOutput if no markers
+  const markers = {};
+  function collectMarkers(src) {
+    for (const line of src.split(/\r?\n/)) {
+      const t = line.trim();
+      for (const key of ['LIVE_VIEW_URL', 'VNC_PASSWORD', 'CONTROL_URL', 'CONTROL_TOKEN', 'READY', 'SESSION_UPDATE']) {
+        if (t.startsWith(key + '=')) {
+          markers[key] = t.slice(key.length + 1).trim();
+        }
+      }
+    }
+  }
+  collectMarkers(parsed);
+  if (!markers.CONTROL_URL || !markers.CONTROL_TOKEN) {
+    // fallback
+    try {
+      const out = await controlFetchFallbackList(owner, slug, kaggleToken);
+      if (out) collectMarkers(out);
+    } catch {}
+  }
+  if (markers.READY === '1' && markers.CONTROL_URL && markers.CONTROL_TOKEN) {
+    const newSession = {
+      ref,
+      controlUrl: markers.CONTROL_URL,
+      controlToken: markers.CONTROL_TOKEN,
+      liveUrl: markers.LIVE_VIEW_URL || (session && session.liveUrl) || '',
+      vncPassword: markers.VNC_PASSWORD || (session && session.vncPassword) || '',
+      startedAt: session ? session.startedAt : new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    // atomic write
+    try {
+      const tmp = sessionFile + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(newSession, null, 2) + '\n', { mode: 0o600 });
+      try { fs.chmodSync(tmp, 0o600); } catch {}
+      fs.renameSync(tmp, sessionFile);
+      try { fs.chmodSync(sessionFile, 0o600); } catch {}
+      session = newSession;
+      result.tunnelRefreshed = true;
+    } catch {}
+  }
+  if (session) {
+    result.remoteSession = true;
+    result.liveUrl = session.liveUrl || result.liveUrl;
+    result.vncPassword = session.vncPassword || result.vncPassword;
+    if (await probe(session)) {
+      result.controlReachable = true;
+      if (!result.activeUrl) result.activeUrl = '';
+    }
+  }
+  result.updatedAt = Date.now();
+  return result;
+}
+
+async function controlFetchFallbackList(owner, slug, token) {
+  try {
+    const res = await fetch('https://api.kaggle.com/v1/kernels.KernelsApiService/ListKernelSessionOutput', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userName: owner, kernelSlug: slug, pageSize: 50 }),
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await res.json();
+    const log = data && data.log ? data.log : '';
+    let text = '';
+    try {
+      const arr = JSON.parse(log);
+      if (Array.isArray(arr)) text = arr.map((e) => (e && typeof e.data === 'string') ? e.data : '').join('');
+      else text = String(log);
+    } catch {
+      text = String(log);
+    }
+    return text;
+  } catch {
+    return '';
+  }
+}
+
 async function handle(req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -1004,6 +1356,26 @@ async function handle(req, res) {
       remoteControlReachable: await probeRemoteControl(),
       time: Date.now(),
     });
+    return;
+  }
+
+  if (url.pathname === '/v2/remote-session' && req.method === 'GET') {
+    if (!requireAuth(req)) { unauthorized(res); return; }
+    try {
+      const info = await refreshRemoteSession();
+      json(res, 200, {
+        ok: true,
+        remoteSession: !!info.remoteSession,
+        controlReachable: !!info.controlReachable,
+        activeUrl: info.activeUrl || '',
+        liveUrl: info.liveUrl || '',
+        vncPassword: info.vncPassword || '',
+        updatedAt: info.updatedAt || Date.now(),
+        tunnelRefreshed: !!info.tunnelRefreshed,
+      });
+    } catch (e) {
+      json(res, 502, { error: 'remote session unavailable' });
+    }
     return;
   }
 
@@ -1137,7 +1509,27 @@ async function handle(req, res) {
       body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
     } catch { json(res, 400, { error: 'invalid json' }); return; }
     try {
-      const r = await withSyncLock(() => handleV2Sync(body));
+      const r = await withSyncLock(() => handleV3Sync(body));
+      json(res, 200, r);
+    } catch (e) {
+      const msg = String(e && e.message || e);
+      if (/No active Kaggle|Browser control error|fetch failed|unreachable/i.test(msg)) {
+        json(res, 502, { error: msg });
+      } else {
+        json(res, 400, { error: msg });
+      }
+    }
+    return;
+  }
+
+  if (url.pathname === '/v3/sync' && req.method === 'POST') {
+    let body = {};
+    try {
+      const raw = await readBody(req);
+      body = raw.length ? JSON.parse(raw.toString('utf8')) : {};
+    } catch { json(res, 400, { error: 'invalid json' }); return; }
+    try {
+      const r = await withSyncLock(() => handleV3Sync(body));
       json(res, 200, r);
     } catch (e) {
       const msg = String(e && e.message || e);

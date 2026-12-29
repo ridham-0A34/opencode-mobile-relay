@@ -38,6 +38,7 @@ function usage(code = 0) {
   session-sync apply-remote <domain>
   session-sync sync <domain> [origin]
   session-sync remote-to-phone <domain>
+  session-sync remote-session
   session-sync token-path
   session-sync server   (foreground)
 `;
@@ -145,6 +146,11 @@ async function main() {
     const body = { domain, authDomains: ["accounts.google.com","google.com","gmail.com"], phone: null, applyRemote: true };
     if (origin) body.origin = origin;
     const d = await req('POST', '/v2/sync', body);
+    console.log(JSON.stringify(d, null, 2));
+    return;
+  }
+  if (cmd === 'remote-session') {
+    const d = await req('GET', '/v2/remote-session');
     console.log(JSON.stringify(d, null, 2));
     return;
   }
