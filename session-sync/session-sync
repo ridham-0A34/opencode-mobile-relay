@@ -1,0 +1,149 @@
+#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { spawn, execFileSync } = require('child_process');
+
+const HOME = os.homedir();
+const SERVER = path.join(HOME, '.local', 'share', 'opencode-session-sync', 'session-sync-server.js');
+const STATE_DIR = path.join(HOME, '.local', 'share', 'opencode-session-sync');
+const PID_FILE = path.join(STATE_DIR, 'server.pid');
+const TOKEN_FILE = path.join(HOME, '.config', 'opencode', 'secrets', 'session-sync.token');
+const DEFAULT_PORT = process.env.SESSION_SYNC_PORT || '8787';
+const DEFAULT_HOST = process.env.SESSION_SYNC_HOST || '127.0.0.1';
+
+function token() { return fs.readFileSync(TOKEN_FILE, 'utf8').trim(); }
+function base() { return `http://${DEFAULT_HOST}:${DEFAULT_PORT}`; }
+async function req(method, path, body) {
+  const res = await fetch(base() + path, {
+    method,
+    headers: { Authorization: `Bearer ${token()}`, 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+  if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+  return data;
+}
+
+function usage(code = 0) {
+  const msg = `Usage:
+  session-sync start
+  session-sync stop
+  session-sync status
+  session-sync health
+  session-sync remote-cookies <domain>
+  session-sync remote-storage <domain>
+  session-sync apply-remote <domain>
+  session-sync token-path
+  session-sync server   (foreground)
+`;
+  (code ? console.error : console.log)(msg);
+  process.exit(code);
+}
+
+async function main() {
+  const cmd = process.argv[2];
+  const args = process.argv.slice(3);
+  if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') usage(0);
+
+  if (cmd === 'server') {
+    require(SERVER);
+    return;
+  }
+  if (cmd === 'start') {
+    if (!fs.existsSync(SERVER)) throw new Error('Server file missing: ' + SERVER);
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    let running = false;
+    try {
+      const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
+      if (pid && process.kill(pid, 0) === true) running = true;
+    } catch {}
+    if (running) { console.log('Server already running.'); return; }
+    const out = fs.openSync(path.join(STATE_DIR, 'server.log'), 'a');
+    const child = spawn(process.execPath, [SERVER], {
+      detached: true,
+      stdio: ['ignore', out, out],
+      env: process.env,
+    });
+    child.unref();
+    fs.writeFileSync(PID_FILE, String(child.pid) + '\n', { mode: 0o600 });
+    // wait for health
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 500));
+      try {
+        const h = await fetch(`http://${DEFAULT_HOST}:${DEFAULT_PORT}/health`);
+        if (h.ok) { console.log(`Server started (pid ${child.pid}).`); return; }
+      } catch {}
+    }
+    console.log(`Server start requested (pid ${child.pid}); health not confirmed yet.`);
+    return;
+  }
+  if (cmd === 'stop') {
+    try {
+      const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
+      if (pid) process.kill(pid, 'SIGTERM');
+    } catch {}
+    try { fs.unlinkSync(PID_FILE); } catch {}
+    console.log('Server stopped.');
+    return;
+  }
+  if (cmd === 'status') {
+    let pid = null;
+    try { pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim()); } catch {}
+    let alive = false;
+    if (pid) try { alive = process.kill(pid, 0) === true; } catch { alive = false; }
+    console.log(`PID: ${pid || 'none'} (${alive ? 'running' : 'not running'})`);
+    try {
+      const h = await fetch(`http://${DEFAULT_HOST}:${DEFAULT_PORT}/health`);
+      const d = await h.json();
+      console.log(`Health: ${h.ok ? 'ok' : 'not ok'}`);
+      console.log(`Host: ${d.host}:${d.port}`);
+      console.log(`Remote Kaggle session: ${d.remoteSession ? 'present' : 'missing'}`);
+    } catch (e) {
+      console.log(`Health: unreachable (${e.message})`);
+    }
+    return;
+  }
+  if (cmd === 'health') {
+    const h = await fetch(`http://${DEFAULT_HOST}:${DEFAULT_PORT}/health`);
+    console.log(JSON.stringify(await h.json(), null, 2));
+    return;
+  }
+  if (cmd === 'remote-cookies') {
+    const domain = args[0];
+    if (!domain) usage(2);
+    const d = await req('GET', `/remote/cookies?domain=${encodeURIComponent(domain)}`);
+    console.log(`domain=${d.domain} count=${d.count}`);
+    for (const c of d.cookies || []) {
+      console.log(`- ${c.name} (domain=${c.domain || ''}, path=${c.path || '/'}, httpOnly=${!!c.httpOnly}, secure=${!!c.secure})`);
+    }
+    return;
+  }
+  if (cmd === 'remote-storage') {
+    const domain = args[0];
+    if (!domain) usage(2);
+    const d = await req('GET', `/remote/storage?domain=${encodeURIComponent(domain)}`);
+    console.log(`domain=${d.domain} keys=${d.keys}`);
+    console.log(Object.keys(d.localStorage || {}).join('\n'));
+    return;
+  }
+  if (cmd === 'apply-remote') {
+    const domain = args[0];
+    if (!domain) usage(2);
+    const d = await req('POST', '/remote/apply', { domain });
+    console.log(JSON.stringify(d));
+    return;
+  }
+  if (cmd === 'token-path') {
+    console.log(TOKEN_FILE);
+    return;
+  }
+  usage(2);
+}
+
+main().catch((e) => {
+  console.error(`session-sync: ${e.message || e}`);
+  process.exit(1);
+});

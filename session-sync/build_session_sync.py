@@ -1,0 +1,734 @@
+import os, sys, shutil, subprocess, urllib.request, zipfile, base64, gzip, hashlib
+
+WORK = "/kaggle/working/session-sync-build"
+OUT_APK = "/kaggle/working/session-sync.apk"
+SRC = os.path.join(WORK, "src")
+RES = os.path.join(WORK, "res")
+GEN = os.path.join(WORK, "gen")
+CLASSES = os.path.join(WORK, "classes")
+DEX = os.path.join(WORK, "dex")
+SDK = "/kaggle/working/android-sdk"
+
+def run(cmd, cwd=None, env=None, input_text=None, check=True):
+    print("$ " + " ".join(str(x) for x in cmd), flush=True)
+    r = subprocess.run(cmd, cwd=cwd, env=env, input=input_text, text=True,
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if r.stdout:
+        print(r.stdout, flush=True)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"command failed ({r.returncode}): {' '.join(str(x) for x in cmd)}")
+    return r
+
+def ensure_dir(p): os.makedirs(p, exist_ok=True)
+def write(path, content):
+    ensure_dir(os.path.dirname(path))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+if os.path.exists(WORK): shutil.rmtree(WORK)
+for p in (WORK,SRC,RES,GEN,CLASSES,DEX): ensure_dir(p)
+
+manifest = '''<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.ridham.sessionsync">
+
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Session Sync"
+        android:usesCleartextTraffic="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+'''
+
+layout = '''<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:orientation="vertical"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="8dp">
+
+    <EditText
+        android:id="@+id/url_field"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:hint="Site URL"
+        android:inputType="textUri"
+        android:singleLine="true" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <EditText
+            android:id="@+id/server_field"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="Relay server URL"
+            android:inputType="textUri"
+            android:singleLine="true" />
+        <EditText
+            android:id="@+id/token_field"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:hint="Relay token"
+            android:inputType="textPassword"
+            android:singleLine="true" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal">
+        <CheckBox
+            android:id="@+id/auto_sync"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Auto sync" />
+        <Button
+            android:id="@+id/load_button"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Load" />
+        <Button
+            android:id="@+id/sync_button"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Sync now" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/status_text"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Ready"
+        android:textSize="12sp" />
+
+    <WebView
+        android:id="@+id/webview"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+</LinearLayout>
+'''
+
+strings = '''<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Session Sync</string>
+</resources>
+'''
+
+java_code = r'''package com.ridham.sessionsync;
+
+import android.app.Activity;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.TextUtils;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.CompoundButton;
+import android.widget.EditText;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLEncoder;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+public class MainActivity extends Activity {
+    private static final String PREFS = "session_sync_prefs";
+
+    private WebView webView;
+    private EditText urlField, serverField, tokenField;
+    private CheckBox autoSync;
+    private TextView statusText;
+    private Button loadButton, syncButton;
+
+    private volatile boolean syncing = false;
+    private volatile boolean suppressAuto = false;
+    private Handler handler = new Handler(Looper.getMainLooper());
+    private Runnable periodicRunnable = null;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        urlField = findViewById(R.id.url_field);
+        serverField = findViewById(R.id.server_field);
+        tokenField = findViewById(R.id.token_field);
+        autoSync = findViewById(R.id.auto_sync);
+        statusText = findViewById(R.id.status_text);
+        loadButton = findViewById(R.id.load_button);
+        syncButton = findViewById(R.id.sync_button);
+        webView = findViewById(R.id.webview);
+
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        urlField.setText(prefs.getString("url", ""));
+        serverField.setText(prefs.getString("server", "http://127.0.0.1:8787"));
+        tokenField.setText(prefs.getString("token", ""));
+        autoSync.setChecked(prefs.getBoolean("auto", false));
+
+        WebSettings s = webView.getSettings();
+        s.setJavaScriptEnabled(true);
+        s.setDomStorageEnabled(true);
+        s.setDatabaseEnabled(true);
+        s.setBuiltInZoomControls(true);
+        s.setDisplayZoomControls(false);
+        s.setSupportZoom(true);
+        s.setLoadWithOverviewMode(true);
+        s.setUseWideViewPort(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        s.setMediaPlaybackRequiresUserGesture(false);
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.setAcceptCookie(true);
+        if (Build.VERSION.SDK_INT >= 21) {
+            cm.setAcceptThirdPartyCookies(webView, true);
+        }
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                status("Loaded: " + url);
+                if (autoSync.isChecked() && !syncing && !suppressAuto) {
+                    pushPhoneState(false);
+                }
+            }
+        });
+        webView.setWebChromeClient(new WebChromeClient());
+
+        loadButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { loadUrl(); }
+        });
+        syncButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { pushPhoneState(true); }
+        });
+        autoSync.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                if (isChecked) startPeriodic(); else stopPeriodic();
+                savePrefs();
+            }
+        });
+
+        if (autoSync.isChecked()) startPeriodic();
+    }
+
+    private void loadUrl() {
+        String url = urlField.getText().toString().trim();
+        if (TextUtils.isEmpty(url)) { toast("Enter URL"); return; }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            url = "https://" + url;
+            urlField.setText(url);
+        }
+        savePrefs();
+        webView.loadUrl(url);
+    }
+
+    private String currentUrl() {
+        String u = webView.getUrl();
+        return u == null ? "" : u;
+    }
+
+    private String currentDomain() {
+        try { return new URL(currentUrl()).getHost(); } catch (Exception e) { return ""; }
+    }
+
+    private String serverUrl() {
+        String s = serverField.getText().toString().trim();
+        if (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
+    }
+
+    private String token() { return tokenField.getText().toString().trim(); }
+
+    private void savePrefs() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        prefs.edit()
+            .putString("url", urlField.getText().toString())
+            .putString("server", serverField.getText().toString())
+            .putString("token", tokenField.getText().toString())
+            .putBoolean("auto", autoSync.isChecked())
+            .apply();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        savePrefs();
+        stopPeriodic();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (autoSync.isChecked()) startPeriodic();
+    }
+
+    private void startPeriodic() {
+        stopPeriodic();
+        periodicRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (autoSync.isChecked() && !syncing) {
+                    pushPhoneState(false);
+                }
+                handler.postDelayed(this, 30000);
+            }
+        };
+        handler.postDelayed(periodicRunnable, 30000);
+    }
+
+    private void stopPeriodic() {
+        if (periodicRunnable != null) handler.removeCallbacks(periodicRunnable);
+        periodicRunnable = null;
+    }
+
+    private void pushPhoneState(final boolean applyRemote) {
+        if (syncing) return;
+        syncing = true;
+        status("Syncing...");
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String url = currentUrl();
+                    String domain = currentDomain();
+                    JSONArray cookies = readCookiesArray(url);
+                    String lsJson = readLocalStorageSync();
+                    JSONObject ls = new JSONObject(lsJson);
+
+                    JSONObject body = new JSONObject();
+                    body.put("domain", domain);
+                    body.put("cookies", cookies);
+                    body.put("localStorage", ls);
+
+                    String resp = httpPost(serverUrl() + "/phone/push", token(), body);
+                    JSONObject r = new JSONObject(resp);
+
+                    if (applyRemote) {
+                        JSONObject ab = new JSONObject();
+                        ab.put("domain", domain);
+                        httpPost(serverUrl() + "/remote/apply", token(), ab);
+                    }
+
+                    String remoteResp = httpGet(serverUrl() + "/remote/cookies?domain=" + URLEncoder.encode(domain, "UTF-8"), token());
+                    JSONObject remote = new JSONObject(remoteResp);
+                    JSONArray remoteCookies = remote.optJSONArray("cookies");
+                    if (remoteCookies != null) applyCookiesToPhone(url, remoteCookies);
+
+                    String storageResp = httpGet(serverUrl() + "/remote/storage?domain=" + URLEncoder.encode(domain, "UTF-8"), token());
+                    JSONObject storageObj = new JSONObject(storageResp);
+
+                    final String msg = "Synced: pushed " + r.optInt("cookieCount") + " cookies; remote " + (remoteCookies == null ? 0 : remoteCookies.length());
+                    status(msg);
+
+                    if (applyRemote) {
+                        suppressAuto = true;
+                        runOnUi(new Runnable() {
+                            @Override
+                            public void run() { webView.reload(); }
+                        });
+                        handler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() { suppressAuto = false; }
+                        }, 3000);
+                    }
+                } catch (Exception e) {
+                    status("Sync failed: " + e.getMessage());
+                } finally {
+                    syncing = false;
+                }
+            }
+        });
+        t.start();
+    }
+
+    private JSONArray readCookiesArray(String url) {
+        JSONArray arr = new JSONArray();
+        String cookieStr = CookieManager.getInstance().getCookie(url);
+        if (cookieStr == null) return arr;
+        String domain = currentDomain();
+        for (String part : cookieStr.split(";")) {
+            part = part.trim();
+            if (part.isEmpty()) continue;
+            int eq = part.indexOf('=');
+            String name, value;
+            if (eq < 0) { name = part; value = ""; }
+            else { name = part.substring(0, eq).trim(); value = part.substring(eq + 1); }
+            if (name.isEmpty()) continue;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("name", name);
+                o.put("value", value);
+                o.put("domain", domain);
+                o.put("path", "/");
+                arr.put(o);
+            } catch (Exception ignored) {}
+        }
+        return arr;
+    }
+
+    private String readLocalStorageSync() {
+        return "{}";
+    }
+
+    private void applyCookiesToPhone(final String url, final JSONArray cookies) {
+        CookieManager cm = CookieManager.getInstance();
+                for (int i = 0; i < cookies.length(); i++) {
+                    try {
+                        JSONObject c = cookies.getJSONObject(i);
+                        String name = c.optString("name");
+                        String value = c.optString("value");
+                        if (name.isEmpty()) continue;
+                        StringBuilder sb = new StringBuilder();
+                        sb.append(name).append("=").append(value);
+                        String domain = c.optString("domain");
+                        if (!domain.isEmpty()) sb.append("; Domain=").append(domain);
+                        String path = c.optString("path", "/");
+                        if (path.isEmpty()) path = "/";
+                        sb.append("; Path=").append(path);
+                        if (c.optBoolean("secure")) sb.append("; Secure");
+                        if (c.optBoolean("httpOnly")) sb.append("; HttpOnly");
+                        double expires = c.optDouble("expires", -1);
+                        if (expires > 0) {
+                            long now = System.currentTimeMillis() / 1000L;
+                            long maxAge = (long) expires - now;
+                            if (maxAge > 0) sb.append("; Max-Age=").append(maxAge);
+                        }
+                        String sameSite = c.optString("sameSite");
+                        if (!sameSite.isEmpty()) sb.append("; SameSite=").append(sameSite);
+                        cm.setCookie(url, sb.toString());
+                    } catch (Exception ignored) {}
+                }
+                cm.flush();
+    }
+
+    private void applyLocalStorageToPhone(final JSONObject obj) {
+        runOnUi(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    JSONArray names = obj.names();
+                    if (names == null) return;
+                    for (int i = 0; i < names.length(); i++) {
+                        String key = names.getString(i);
+                        String val = obj.optString(key);
+                        String js = "localStorage.setItem(" + JSONObject.quote(key) + "," + JSONObject.quote(val) + ");";
+                        webView.evaluateJavascript(js, null);
+                    }
+                } catch (Exception ignored) {}
+            }
+        });
+    }
+
+    private void status(final String s) {
+        runOnUi(new Runnable() {
+            @Override
+            public void run() { statusText.setText(s); }
+        });
+    }
+
+    private void toast(final String s) {
+        runOnUi(new Runnable() {
+            @Override
+            public void run() { Toast.makeText(MainActivity.this, s, Toast.LENGTH_SHORT).show(); }
+        });
+    }
+
+    private void runOnUi(Runnable r) {
+        if (Looper.myLooper() == Looper.getMainLooper()) r.run();
+        else handler.post(r);
+    }
+
+    private static String httpPost(String urlStr, String token, JSONObject body) throws Exception {
+        URL url = new URL(urlStr);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(60000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+        if (!TextUtils.isEmpty(token)) conn.setRequestProperty("Authorization", "Bearer " + token);
+        byte[] data = body.toString().getBytes("UTF-8");
+        conn.getOutputStream().write(data);
+        int code = conn.getResponseCode();
+        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+        String resp = readStream(is);
+        if (code < 200 || code >= 300) throw new Exception("HTTP " + code + ": " + resp);
+        return resp;
+    }
+
+    private static String httpGet(String urlStr, String token) throws Exception {
+        URL url = new URL(urlStr);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(60000);
+        if (!TextUtils.isEmpty(token)) conn.setRequestProperty("Authorization", "Bearer " + token);
+        int code = conn.getResponseCode();
+        InputStream is = (code >= 200 && code < 300) ? conn.getInputStream() : conn.getErrorStream();
+        String resp = readStream(is);
+        if (code < 200 || code >= 300) throw new Exception("HTTP " + code + ": " + resp);
+        return resp;
+    }
+
+    private static String readStream(InputStream is) throws Exception {
+        if (is == null) return "";
+        BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"));
+        StringBuilder sb = new StringBuilder();
+        String line;
+        while ((line = br.readLine()) != null) sb.append(line).append("\n");
+        br.close();
+        return sb.toString();
+    }
+}
+'''
+
+write(os.path.join(WORK, "AndroidManifest.xml"), manifest)
+write(os.path.join(RES, "layout", "activity_main.xml"), layout)
+write(os.path.join(RES, "values", "strings.xml"), strings)
+write(os.path.join(SRC, "com", "ridham", "sessionsync", "MainActivity.java"), java_code)
+
+# SDK setup (reuse)
+def download(url, dest):
+    print(f"Downloading {url}", flush=True)
+    urllib.request.urlretrieve(url, dest)
+
+# Try to install JDK 8 for Android-compatible bytecode
+try:
+    subprocess.run(["apt-get","update"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["apt-get","install","-y","openjdk-8-jdk-headless"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+except Exception as e:
+    print("apt jdk8 install error:", e, flush=True)
+
+if not os.path.exists(os.path.join(SDK, "platforms", "android-34", "android.jar")):
+    ensure_dir(SDK)
+    clt_zip = os.path.join(WORK, "cmdline-tools.zip")
+    urls = [
+        "https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip",
+        "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip",
+        "https://dl.google.com/android/repository/commandlinetools-linux-10406996_latest.zip",
+    ]
+    ok = False
+    for u in urls:
+        try:
+            download(u, clt_zip)
+            ok = True
+            break
+        except Exception as e:
+            print(f"failed {u}: {e}", flush=True)
+    if not ok:
+        raise RuntimeError("Could not download command line tools")
+    clt_dir = os.path.join(SDK, "cmdline-tools")
+    ensure_dir(clt_dir)
+    with zipfile.ZipFile(clt_zip) as z:
+        z.extractall(clt_dir)
+    extracted = os.path.join(clt_dir, "cmdline-tools")
+    latest = os.path.join(clt_dir, "latest")
+    if os.path.isdir(extracted) and not os.path.isdir(latest):
+        os.rename(extracted, latest)
+    elif os.path.isdir(extracted):
+        os.makedirs(latest, exist_ok=True)
+        for name in os.listdir(extracted):
+            shutil.move(os.path.join(extracted, name), os.path.join(latest, name))
+        os.rmdir(extracted)
+    sdkmanager = os.path.join(latest, "bin", "sdkmanager")
+    os.chmod(sdkmanager, 0o755)
+    env = dict(os.environ)
+    env["ANDROID_SDK_ROOT"] = SDK
+    env["ANDROID_HOME"] = SDK
+    run([sdkmanager, "--licenses"], env=env, input_text="y\n"*100)
+    for pkg in ["platforms;android-34", "build-tools;34.0.0"]:
+        try:
+            run([sdkmanager, pkg], env=env)
+        except Exception as e:
+            print(f"install failed for {pkg}: {e}", flush=True)
+            if pkg == "build-tools;34.0.0":
+                run([sdkmanager, "build-tools;33.0.2"], env=env)
+            else:
+                raise
+
+build_tools_candidates = []
+bt_root = os.path.join(SDK, "build-tools")
+for name in sorted(os.listdir(bt_root), reverse=True):
+    build_tools_candidates.append(os.path.join(bt_root, name))
+BUILD_TOOLS = None
+for c in build_tools_candidates:
+    if "34.0.0" in c:
+        BUILD_TOOLS = c
+        break
+if BUILD_TOOLS is None:
+    BUILD_TOOLS = build_tools_candidates[0]
+PLATFORM = os.path.join(SDK, "platforms", "android-34")
+ANDROID_JAR = os.path.join(PLATFORM, "android.jar")
+print("BUILD_TOOLS", BUILD_TOOLS, flush=True)
+print("ANDROID_JAR exists", os.path.exists(ANDROID_JAR), flush=True)
+
+AAPT2 = os.path.join(BUILD_TOOLS, "aapt2")
+D8 = os.path.join(BUILD_TOOLS, "d8")
+APKSIGNER = os.path.join(BUILD_TOOLS, "apksigner")
+ZIPALIGN = os.path.join(BUILD_TOOLS, "zipalign")
+for p in (AAPT2, D8, APKSIGNER, ZIPALIGN):
+    print("tool", p, os.path.exists(p), flush=True)
+
+env = dict(os.environ)
+env["ANDROID_SDK_ROOT"] = SDK
+env["ANDROID_HOME"] = SDK
+jdk8="/usr/lib/jvm/java-8-openjdk-amd64"
+jdk11="/usr/lib/jvm/java-11-openjdk-amd64"
+if os.path.exists(jdk8):
+    env["JAVA_HOME"] = jdk8
+elif os.path.exists(jdk11):
+    env["JAVA_HOME"] = jdk11
+else:
+    env["JAVA_HOME"] = env.get("JAVA_HOME", "")
+
+compiled_res = os.path.join(WORK, "compiled_res.zip")
+run([AAPT2, "compile", "--dir", RES, "-o", compiled_res], env=env)
+
+unaligned_apk = os.path.join(WORK, "unaligned.apk")
+run([AAPT2, "link",
+     "-I", ANDROID_JAR,
+     "--manifest", os.path.join(WORK, "AndroidManifest.xml"),
+     "-o", unaligned_apk,
+     compiled_res,
+     "--java", GEN], env=env)
+
+java_files = []
+for root, _, files in os.walk(SRC):
+    for f in files:
+        if f.endswith(".java"):
+            java_files.append(os.path.join(root, f))
+for root, _, files in os.walk(GEN):
+    for f in files:
+        if f.endswith(".java"):
+            java_files.append(os.path.join(root, f))
+print("java files:", java_files, flush=True)
+javac = os.path.join(env["JAVA_HOME"],"bin","javac") if env.get("JAVA_HOME") else "javac"
+run([javac, "-source", "8", "-target", "8", "-g:none", "-d", CLASSES, "-cp", ANDROID_JAR] + java_files, env=env)
+
+# Debug inspect inner class
+try:
+    run(["javap", "-v", "-p", os.path.join(CLASSES, "com", "ridham", "sessionsync", "MainActivity$7.class")], env=env, check=False)
+except Exception as e:
+    print("javap failed:", e, flush=True)
+
+# Identify malformed inner class
+# Focused info for MainActivity$7
+# Focused info for MainActivity$9
+try:
+    r = subprocess.run(["javap","-v","-p",os.path.join(CLASSES,"com","ridham","sessionsync","MainActivity$9.class")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in (r.stdout or "").splitlines():
+        if "val\$" in line or "class com.ridham" in line or "implements" in line:
+            print("FOCUSED9:", line.strip(), flush=True)
+except Exception as e:
+    print("FOCUSED9 failed", e, flush=True)
+try:
+    r = subprocess.run(["javap","-v","-p",os.path.join(CLASSES,"com","ridham","sessionsync","MainActivity$7.class")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for line in (r.stdout or "").splitlines():
+        if "Classfile version" in line or "SourceFile:" in line or "minor version" in line or "major version" in line:
+            print("FOCUSED7:", line, flush=True)
+except Exception as e:
+    print("FOCUSED7 failed", e, flush=True)
+inner_dir = os.path.join(CLASSES, "com", "ridham", "sessionsync")
+for name in sorted(os.listdir(inner_dir)):
+    if name.startswith("MainActivity$") and name.endswith(".class"):
+        path = os.path.join(inner_dir, name)
+        try:
+            run(["javap", "-p", path], env=env, check=False)
+            print("JAVAP_OK", name, flush=True)
+        except Exception as e:
+            print("JAVAP_FAIL", name, str(e)[:200], flush=True)
+
+class_files = []
+for root, _, files in os.walk(CLASSES):
+    for f in files:
+        if f.endswith(".class"):
+            class_files.append(os.path.join(root, f))
+print("class files:", class_files, flush=True)
+D8 = os.path.join(BUILD_TOOLS, "d8")
+run([D8, "--min-api", "24", "--output", DEX] + class_files, env=env)
+
+dex_path = os.path.join(DEX, "classes.dex")
+assert os.path.exists(dex_path), "classes.dex not found"
+run(["zip", "-j", unaligned_apk, dex_path], env=env)
+
+aligned_apk = os.path.join(WORK, "aligned.apk")
+run([ZIPALIGN, "-p", "4", unaligned_apk, aligned_apk], env=env)
+
+ks = os.path.join(WORK, "debug.keystore")
+if not os.path.exists(ks):
+    run(["keytool", "-genkeypair", "-v",
+         "-keystore", ks,
+         "-storepass", "android",
+         "-alias", "androiddebugkey",
+         "-keypass", "android",
+         "-keyalg", "RSA",
+         "-keysize", "2048",
+         "-validity", "10000",
+         "-dname", "CN=Android Debug,O=Android,C=US"], env=env, input_text="android\n")
+
+run([APKSIGNER, "sign",
+     "--ks", ks,
+     "--ks-pass", "pass:android",
+     "--key-pass", "pass:android",
+     "--out", OUT_APK,
+     aligned_apk], env=env)
+
+run([APKSIGNER, "verify", "-v", OUT_APK], env=env)
+aapt = os.path.join(BUILD_TOOLS, "aapt")
+if os.path.exists(aapt):
+    run([aapt, "dump", "badging", OUT_APK], env=env)
+
+size = os.path.getsize(OUT_APK)
+sha = hashlib.sha256(open(OUT_APK, "rb").read()).hexdigest()
+print(f"BUILD_OK size={size} sha256={sha}", flush=True)
+
+data = open(OUT_APK, "rb").read()
+gz = gzip.compress(data)
+b64 = base64.b64encode(gz).decode("ascii")
+print("@@FILE_BEGIN session-sync.apk gzip", flush=True)
+for i in range(0, len(b64), 8192):
+    print("@@FILE_CHUNK " + b64[i:i+8192], flush=True)
+print("@@FILE_END", flush=True)
