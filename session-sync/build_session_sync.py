@@ -216,6 +216,8 @@ public class MainActivity extends Activity {
     private Button loadButton, syncButton, reconnectButton;
     private RadioGroup modeGroup;
     private RadioButton remoteRadio, localRadio;
+    private Runnable passwordRetryRunnable = null;
+    private int passwordTries = 0;
 
     private volatile boolean syncing = false;
     private volatile boolean suppressAuto = false;
@@ -298,7 +300,7 @@ public class MainActivity extends Activity {
                     applyLocalStorageToPhone(obj);
                 }
                 if (isRemoteMode() && pendingPassword != null && !pendingPassword.isEmpty()) {
-                    injectPassword();
+                    schedulePasswordInjection();
                 }
                 status("Loaded: " + url);
                 if (!isRemoteMode() && autoSync.isChecked() && !syncing && !suppressAuto) {
@@ -496,15 +498,40 @@ public class MainActivity extends Activity {
         t.start();
     }
 
-    private void injectPassword() {
+    private void schedulePasswordInjection() {
+        if (passwordRetryRunnable != null) handler.removeCallbacks(passwordRetryRunnable);
+        passwordTries = 0;
+        passwordRetryRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!isRemoteMode() || pendingPassword == null || pendingPassword.isEmpty()) return;
+                if (passwordTries >= 10) return;
+                passwordTries++;
+                injectPassword(new ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        if (value != null && value.contains("true")) return;
+                        if (passwordRetryRunnable != null) handler.postDelayed(passwordRetryRunnable, 700);
+                    }
+                });
+            }
+        };
+        handler.postDelayed(passwordRetryRunnable, 300);
+    }
+
+    private void injectPassword(ValueCallback<String> cb) {
         if (pendingPassword == null || pendingPassword.isEmpty()) return;
         String js = "(function(){try{"
                 + "var p=" + jsonString(pendingPassword) + ";"
-                + "var sels=['input[type=password]','#noVNC_password','#password','input[name=password]','input[name=vncPassword]'];"
-                + "for(var i=0;i<sels.length;i++){var n=document.querySelectorAll(sels[i]);for(var j=0;j<n.length;j++){n[j].value=p;n[j].dispatchEvent(new Event('input',{bubbles:true}));n[j].dispatchEvent(new Event('change',{bubbles:true}));}}"
-                + "var btns=document.querySelectorAll('button,input[type=submit]');for(var i=0;i<btns.length;i++){var t=(btns[i].textContent||btns[i].value||'').toLowerCase();if(t.indexOf('connect')>=0){btns[i].click();break;}}"
-                + "}catch(e){}})();";
-        webView.evaluateJavascript(js, null);
+                + "var sels=['#noVNC_password_input','#noVNC_credentials_dlg input[type=password]','input[type=password]','#noVNC_password','#password','input[name=password]','input[name=vncPassword]'];"
+                + "var filled=false;"
+                + "for(var i=0;i<sels.length;i++){var n=document.querySelectorAll(sels[i]);for(var j=0;j<n.length;j++){var el=n[j];var st=window.getComputedStyle(el);if(st.display==='none'||st.visibility==='hidden'||el.offsetParent===null)continue;el.focus();el.value=p;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));filled=true;if(i===0)break;}}"
+                + "if(!filled)return false;"
+                + "var btns=document.querySelectorAll('button,input[type=submit],input[type=button]');"
+                + "for(var k=0;k<btns.length;k++){var b=btns[k];var bs=window.getComputedStyle(b);if(bs.display==='none'||bs.visibility==='hidden'||b.offsetParent===null)continue;var t=(b.textContent||b.value||'').trim().toLowerCase();if(t.indexOf('connect')>=0||t==='ok'||t==='send'||t==='authenticate'||t==='login'){b.click();return true;}}"
+                + "return true;"
+                + "}catch(e){return false;}})();";
+        webView.evaluateJavascript(js, cb);
     }
 
     private static String jsonString(String s) {
